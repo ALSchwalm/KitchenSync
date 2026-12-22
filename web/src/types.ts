@@ -70,6 +70,10 @@ export interface ActiveTransfer {
   direction: 'download' | 'upload'
   bytes_transferred: number
   total_bytes: number
+  batch_completed_bytes?: number
+  batch_total_bytes?: number
+  batch_file_index?: number
+  batch_total_files?: number
   bytes_per_sec: number
   started_at: string
 }

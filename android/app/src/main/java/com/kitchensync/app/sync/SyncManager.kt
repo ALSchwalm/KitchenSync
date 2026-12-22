@@ -5,6 +5,8 @@ import android.net.Uri
 import com.kitchensync.app.data.LocalDb
 import com.kitchensync.app.data.PairedCredentials
 import com.kitchensync.app.storage.SafStorageAdapter
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 data class TransferProgress(
     val folderId: String,
@@ -12,6 +14,10 @@ data class TransferProgress(
     val direction: String, // "download" or "upload"
     val bytesTransferred: Long,
     val totalBytes: Long,
+    val batchCompletedBytes: Long,
+    val batchTotalBytes: Long,
+    val batchFileIndex: Int,
+    val batchTotalFiles: Int,
     val bytesPerSec: Long,
 )
 
@@ -37,10 +43,15 @@ class SyncManager(
         folder: RemoteFolderDto,
         treeUri: Uri,
         revertReceiveOnly: Boolean = false,
+        onPhase: ((String?) -> Unit)? = null,
         onProgress: ((TransferProgress?) -> Unit)? = null,
-    ): FolderSyncSummary {
+    ): FolderSyncSummary = globalLock.withLock {
         if (folder.paused) return FolderSyncSummary()
 
+        // Clear any stale pre-sync status (such as "unmapped") as soon as syncing begins.
+        client.reportStatus(creds, folder.folderId, -1L, emptyList())
+
+        onPhase?.invoke("${folder.label}: Fetching server manifest...")
         val manifest = client.fetchManifest(creds, folder.folderId)
         val remoteMap = manifest.entries.associate { e ->
             e.relPath to FileState(
@@ -54,7 +65,11 @@ class SyncManager(
 
         val baseMap = db.getBaseFiles(folder.folderId)
         val matcher = IgnoreMatcher(folder.ignorePatterns)
-        val (localMap, safRefs) = saf.scanTree(treeUri, matcher, baseMap)
+        onPhase?.invoke("${folder.label}: Scanning local folder...")
+        val (localMap, safRefs) = saf.scanTree(treeUri, matcher, baseMap) { msg ->
+            onPhase?.invoke("${folder.label}: $msg")
+        }
+        onPhase?.invoke("${folder.label}: Comparing ${localMap.size} local vs ${remoteMap.size} server entries...")
         val mode = FolderMode.fromWire(folder.mode)
         val actions = Reconciler.reconcile(baseMap, localMap, remoteMap, mode, creds.deviceName)
 
@@ -66,6 +81,29 @@ class SyncManager(
         var localOnly = 0
         var errors = 0
         val issues = mutableListOf<StatusIssueDto>()
+
+        // Pre-calculate total files and bytes to transfer in this folder sync pass.
+        var batchTotalFiles = 0
+        var batchTotalBytes = 0L
+        for (a in actions) {
+            when (a.type) {
+                ActionType.DOWNLOAD -> {
+                    batchTotalFiles++
+                    batchTotalBytes += a.remote?.size ?: 0L
+                }
+                ActionType.UPLOAD -> {
+                    batchTotalFiles++
+                    batchTotalBytes += a.local?.size ?: 0L
+                }
+                ActionType.CONFLICT -> {
+                    batchTotalFiles++
+                    batchTotalBytes += (a.remote?.size ?: 0L) + (a.local?.size ?: 0L)
+                }
+                else -> Unit
+            }
+        }
+        var batchFileIndex = 0
+        var batchCompletedBytes = 0L
 
         for (act in actions) {
             try {
@@ -79,9 +117,11 @@ class SyncManager(
                     }
 
                     ActionType.DOWNLOAD -> {
+                        batchFileIndex++
                         val startedMs = System.currentTimeMillis()
                         val total = act.remote!!.size
-                        val written = client.downloadFile(creds, folder.folderId, act.relPath) { stream ->
+                        val batch = BatchMeta(batchCompletedBytes, batchTotalBytes, batchFileIndex, batchTotalFiles)
+                        val written = client.downloadFile(creds, folder.folderId, act.relPath, batch) { stream ->
                             saf.writeFile(treeUri, act.relPath, stream, act.remote.sha256) { bytes ->
                                 val elapsedSec = ((System.currentTimeMillis() - startedMs).coerceAtLeast(1L)) / 1000.0
                                 onProgress?.invoke(
@@ -91,12 +131,16 @@ class SyncManager(
                                         direction = "download",
                                         bytesTransferred = bytes,
                                         totalBytes = total,
+                                        batchCompletedBytes = batchCompletedBytes + bytes,
+                                        batchTotalBytes = batchTotalBytes,
+                                        batchFileIndex = batchFileIndex,
+                                        batchTotalFiles = batchTotalFiles,
                                         bytesPerSec = (bytes / elapsedSec).toLong(),
                                     )
                                 )
                             }
                         }
-                        onProgress?.invoke(null)
+                        batchCompletedBytes += total
                         db.upsertBaseFile(folder.folderId, written)
                         db.addLog("info", folder.folderId, act.relPath, "Downloaded (${written.size} bytes)")
                         down++
@@ -110,16 +154,19 @@ class SyncManager(
                     }
 
                     ActionType.UPLOAD -> {
+                        batchFileIndex++
                         val ref = safRefs[act.relPath] ?: error("Missing SAF ref for ${act.relPath}")
                         val baseSha = if (act.base != null && act.base.exists()) act.base.sha256 else "NONE"
                         val startedMs = System.currentTimeMillis()
                         val total = act.local!!.size
+                        val batch = BatchMeta(batchCompletedBytes, batchTotalBytes, batchFileIndex, batchTotalFiles)
                         client.uploadFile(
                             creds,
                             folder.folderId,
                             act.relPath,
                             act.local,
                             baseSha,
+                            batch = batch,
                             onBytesSent = { bytes ->
                                 val elapsedSec = ((System.currentTimeMillis() - startedMs).coerceAtLeast(1L)) / 1000.0
                                 onProgress?.invoke(
@@ -129,6 +176,10 @@ class SyncManager(
                                         direction = "upload",
                                         bytesTransferred = bytes,
                                         totalBytes = total,
+                                        batchCompletedBytes = batchCompletedBytes + bytes,
+                                        batchTotalBytes = batchTotalBytes,
+                                        batchFileIndex = batchFileIndex,
+                                        batchTotalFiles = batchTotalFiles,
                                         bytesPerSec = (bytes / elapsedSec).toLong(),
                                     )
                                 )
@@ -136,7 +187,7 @@ class SyncManager(
                         ) {
                             saf.openInputStream(ref.uri)
                         }
-                        onProgress?.invoke(null)
+                        batchCompletedBytes += total
                         db.upsertBaseFile(folder.folderId, act.local)
                         db.addLog("info", folder.folderId, act.relPath, "Uploaded (${act.local.size} bytes)")
                         up++
@@ -214,7 +265,14 @@ class SyncManager(
             }
         }
 
+        onProgress?.invoke(null)
+        onPhase?.invoke(null)
         client.reportStatus(creds, folder.folderId, manifest.currentSeq, issues)
-        return FolderSyncSummary(down, up, del, conflicts, blocked, localOnly, errors)
+        FolderSyncSummary(down, up, del, conflicts, blocked, localOnly, errors)
+    }
+
+    companion object {
+        // Process-wide lock so background WorkManager and foreground UI never sync concurrently.
+        val globalLock = ReentrantLock()
     }
 }

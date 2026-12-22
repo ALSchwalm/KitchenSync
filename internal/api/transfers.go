@@ -10,19 +10,31 @@ import (
 )
 
 type ActiveTransfer struct {
-	ID               string    `json:"id"`
-	DeviceID         string    `json:"device_id"`
-	DeviceName       string    `json:"device_name"`
-	FolderID         string    `json:"folder_id"`
-	RelPath          string    `json:"rel_path"`
-	Direction        string    `json:"direction"` // "download" (server->device) or "upload" (device->server)
-	BytesTransferred int64     `json:"bytes_transferred"`
-	TotalBytes       int64     `json:"total_bytes"`
-	BytesPerSec      float64   `json:"bytes_per_sec"`
-	StartedAt        time.Time `json:"started_at"`
+	ID                    string    `json:"id"`
+	DeviceID              string    `json:"device_id"`
+	DeviceName            string    `json:"device_name"`
+	FolderID              string    `json:"folder_id"`
+	RelPath               string    `json:"rel_path"`
+	Direction             string    `json:"direction"` // "download" (server->device) or "upload" (device->server)
+	BytesTransferred      int64     `json:"bytes_transferred"`
+	TotalBytes            int64     `json:"total_bytes"`
+	BatchCompletedBytes   int64     `json:"batch_completed_bytes,omitempty"`
+	BatchTotalBytes       int64     `json:"batch_total_bytes,omitempty"`
+	BatchFileIndex        int       `json:"batch_file_index,omitempty"`
+	BatchTotalFiles       int       `json:"batch_total_files,omitempty"`
+	BytesPerSec           float64   `json:"bytes_per_sec"`
+	StartedAt             time.Time `json:"started_at"`
 
 	lastSampleAt    time.Time
 	lastSampleBytes int64
+	lastActivityAt  time.Time
+}
+
+type BatchProgress struct {
+	CompletedBytes int64
+	TotalBytes     int64
+	FileIndex      int
+	TotalFiles     int
 }
 
 type TransferTracker struct {
@@ -40,20 +52,31 @@ func NewTransferTracker(onUpdate func(list []ActiveTransfer)) *TransferTracker {
 	}
 }
 
-func (t *TransferTracker) Start(deviceID, deviceName, folderID, relPath, direction string, totalBytes int64) string {
+func (t *TransferTracker) Start(deviceID, deviceName, folderID, relPath, direction string, totalBytes int64, batch BatchProgress) string {
 	id := uuid.NewString()
 	now := time.Now()
 	t.mu.Lock()
+	// Remove any stale/duplicate transfer for the same device+folder+file+direction.
+	for oldID, old := range t.transfers {
+		if old.DeviceID == deviceID && old.FolderID == folderID && old.RelPath == relPath && old.Direction == direction {
+			delete(t.transfers, oldID)
+		}
+	}
 	t.transfers[id] = &ActiveTransfer{
-		ID:           id,
-		DeviceID:     deviceID,
-		DeviceName:   deviceName,
-		FolderID:     folderID,
-		RelPath:      relPath,
-		Direction:    direction,
-		TotalBytes:   totalBytes,
-		StartedAt:    now,
-		lastSampleAt: now,
+		ID:                  id,
+		DeviceID:            deviceID,
+		DeviceName:          deviceName,
+		FolderID:            folderID,
+		RelPath:             relPath,
+		Direction:           direction,
+		TotalBytes:          totalBytes,
+		BatchCompletedBytes: batch.CompletedBytes,
+		BatchTotalBytes:     batch.TotalBytes,
+		BatchFileIndex:      batch.FileIndex,
+		BatchTotalFiles:     batch.TotalFiles,
+		StartedAt:           now,
+		lastSampleAt:        now,
+		lastActivityAt:      now,
 	}
 	snap := t.snapshotLocked()
 	t.lastEmit = now
@@ -75,6 +98,7 @@ func (t *TransferTracker) AddBytes(id string, delta int64) {
 	t.mu.Lock()
 	if tr, ok := t.transfers[id]; ok {
 		tr.BytesTransferred += delta
+		tr.lastActivityAt = now
 		dt := now.Sub(tr.lastSampleAt).Seconds()
 		if dt >= 0.25 {
 			instRate := float64(tr.BytesTransferred-tr.lastSampleBytes) / dt
@@ -120,8 +144,13 @@ func (t *TransferTracker) Snapshot() []ActiveTransfer {
 }
 
 func (t *TransferTracker) snapshotLocked() []ActiveTransfer {
+	cutoff := time.Now().Add(-30 * time.Second)
 	out := make([]ActiveTransfer, 0, len(t.transfers))
-	for _, tr := range t.transfers {
+	for id, tr := range t.transfers {
+		if tr.lastActivityAt.Before(cutoff) {
+			delete(t.transfers, id)
+			continue
+		}
 		out = append(out, *tr)
 	}
 	return out

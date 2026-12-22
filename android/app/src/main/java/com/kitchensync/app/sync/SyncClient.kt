@@ -76,6 +76,13 @@ data class InitUploadResponse(
     val offset: Long,
 )
 
+data class BatchMeta(
+    val completedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val fileIndex: Int = 0,
+    val totalFiles: Int = 0,
+)
+
 class SyncClient {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
@@ -128,9 +135,18 @@ class SyncClient {
         }
     }
 
-    fun <T> downloadFile(creds: PairedCredentials, folderId: String, relPath: String, consumer: (InputStream) -> T): T {
+    fun <T> downloadFile(
+        creds: PairedCredentials,
+        folderId: String,
+        relPath: String,
+        batch: BatchMeta = BatchMeta(),
+        consumer: (InputStream) -> T,
+    ): T {
         val encoded = URLEncoder.encode(relPath, "UTF-8")
-        val req = authedBuilder(creds, "/api/v1/sync/folders/$folderId/files?path=$encoded").get().build()
+        val req = authedBuilder(creds, "/api/v1/sync/folders/$folderId/files?path=$encoded")
+            .applyBatchHeaders(batch)
+            .get()
+            .build()
         http.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
                 throw IOException("Download $relPath failed (${resp.code}): ${resp.body?.string().orEmpty()}")
@@ -146,11 +162,12 @@ class SyncClient {
         relPath: String,
         state: FileState,
         expectedBaseSha: String,
+        batch: BatchMeta = BatchMeta(),
         onBytesSent: ((Long) -> Unit)? = null,
         openStream: () -> InputStream,
     ) {
         if (state.size > CHUNK_SIZE) {
-            uploadChunked(creds, folderId, relPath, state, expectedBaseSha, onBytesSent, openStream)
+            uploadChunked(creds, folderId, relPath, state, expectedBaseSha, batch, onBytesSent, openStream)
             return
         }
         val encoded = URLEncoder.encode(relPath, "UTF-8")
@@ -178,6 +195,7 @@ class SyncClient {
             }
         }
         val req = authedBuilder(creds, "/api/v1/sync/folders/$folderId/files?path=$encoded")
+            .applyBatchHeaders(batch)
             .header("X-File-SHA256", state.sha256)
             .header("X-File-Mtime-Ns", (state.mtimeMs * 1_000_000L).toString())
             .header("X-Expected-Base-SHA256", expectedBaseSha)
@@ -196,6 +214,7 @@ class SyncClient {
         relPath: String,
         state: FileState,
         expectedBaseSha: String,
+        batch: BatchMeta,
         onBytesSent: ((Long) -> Unit)?,
         openStream: () -> InputStream,
     ) {
@@ -221,6 +240,7 @@ class SyncClient {
                 }
                 if (filled == 0) break
                 val chunkReq = authedBuilder(creds, "/api/v1/sync/folders/$folderId/uploads/$uploadId")
+                    .applyBatchHeaders(batch.copy(completedBytes = batch.completedBytes + offset))
                     .header("X-Upload-Offset", offset.toString())
                     .patch(buf.toRequestBody(octetMedia, 0, filled))
                     .build()
@@ -271,7 +291,7 @@ class SyncClient {
 
     fun connectWebSocket(
         creds: PairedCredentials,
-        onConnected: (Boolean) -> Unit,
+        onConnected: (Boolean, String?) -> Unit,
         onFolderUpdated: () -> Unit,
         onRevoked: () -> Unit,
     ): WebSocket {
@@ -281,13 +301,13 @@ class SyncClient {
         val req = Request.Builder()
             .url(wsUrl)
             .header("Authorization", "Bearer ${creds.deviceToken}")
-            .header("X-App-Version", "kitchensync-android/0.1.0")
+            .header("X-App-Version", "kitchensync-android/0.1.6")
             .build()
         return http.newWebSocket(
             req,
             object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
-                    onConnected(true)
+                    onConnected(true, null)
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
@@ -299,14 +319,32 @@ class SyncClient {
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    onConnected(false)
+                    val detail = if (code == 1000) null else "WebSocket closed ($code): ${reason.ifBlank { "no reason" }}"
+                    onConnected(false, detail)
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    onConnected(false)
+                    val code = response?.code
+                    val detail = when {
+                        code != null && code != 101 ->
+                            "Live sync (WebSocket) rejected with HTTP $code (${t.message ?: "handshake failed"}). If behind Nginx/reverse proxy, ensure Upgrade and Connection headers are forwarded for /api/v1/sync/events."
+                        else ->
+                            "Live sync (WebSocket) disconnected: ${t.message ?: t.javaClass.simpleName}"
+                    }
+                    onConnected(false, detail)
                 }
             },
         )
+    }
+
+    private fun Request.Builder.applyBatchHeaders(batch: BatchMeta): Request.Builder {
+        if (batch.totalBytes > 0) {
+            header("X-Batch-Completed-Bytes", batch.completedBytes.toString())
+            header("X-Batch-Total-Bytes", batch.totalBytes.toString())
+            header("X-Batch-File-Index", batch.fileIndex.toString())
+            header("X-Batch-Total-Files", batch.totalFiles.toString())
+        }
+        return this
     }
 
     private fun authedBuilder(creds: PairedCredentials, path: String): Request.Builder {

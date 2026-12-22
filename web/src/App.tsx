@@ -284,6 +284,11 @@ export default function App() {
                     tr.total_bytes > 0
                       ? Math.min(100, Math.round((tr.bytes_transferred / tr.total_bytes) * 100))
                       : 0
+                  const hasBatch = (tr.batch_total_bytes ?? 0) > 0
+                  const batchDone = (tr.batch_completed_bytes ?? 0) + tr.bytes_transferred
+                  const batchTotal = tr.batch_total_bytes ?? 0
+                  const batchPct =
+                    hasBatch ? Math.min(100, Math.round((batchDone / batchTotal) * 100)) : 0
                   return (
                     <div key={tr.id} className="rounded-xl border border-slate-800 bg-slate-900/80 p-3">
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -306,6 +311,27 @@ export default function App() {
                             className="h-full rounded-full bg-sky-400 transition-all duration-200"
                             style={{ width: `${pct}%` }}
                           />
+                        </div>
+                      )}
+                      {hasBatch && (
+                        <div className="mt-2 border-t border-slate-800/80 pt-2">
+                          <div className="flex items-center justify-between text-[11px] text-slate-400">
+                            <span>
+                              Overall sync
+                              {tr.batch_total_files
+                                ? ` (file ${tr.batch_file_index ?? 1} of ${tr.batch_total_files})`
+                                : ''}
+                            </span>
+                            <span className="font-mono text-slate-300">
+                              {formatBytes(batchDone)} / {formatBytes(batchTotal)} ({batchPct}%)
+                            </span>
+                          </div>
+                          <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-slate-800">
+                            <div
+                              className="h-full rounded-full bg-emerald-400 transition-all duration-200"
+                              style={{ width: `${batchPct}%` }}
+                            />
+                          </div>
                         </div>
                       )}
                     </div>
@@ -492,13 +518,21 @@ export default function App() {
                     No devices paired yet. Click &ldquo;Add Device&rdquo; to generate a pairing QR code.
                   </div>
                 ) : (
-                  devices.map((d) => (
+                  devices.map((d) => {
+                    const recentlyActiveHttp =
+                      !d.online &&
+                      d.status === 'active' &&
+                      Boolean(d.last_seen_at) &&
+                      Date.now() - new Date(d.last_seen_at!).getTime() < 5 * 60 * 1000
+                    return (
                     <div
                       key={d.id}
                       className={`rounded-2xl border p-4 ${
                         d.status === 'revoked'
                           ? 'border-rose-900/50 bg-rose-950/10 opacity-70'
-                          : 'border-slate-800 bg-slate-900/70'
+                          : recentlyActiveHttp
+                            ? 'border-amber-500/40 bg-amber-500/5'
+                            : 'border-slate-800 bg-slate-900/70'
                       }`}
                     >
                       <div className="flex items-start justify-between gap-2">
@@ -509,7 +543,9 @@ export default function App() {
                                 ? 'bg-rose-500'
                                 : d.online
                                   ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]'
-                                  : 'bg-slate-600'
+                                  : recentlyActiveHttp
+                                    ? 'bg-amber-400'
+                                    : 'bg-slate-600'
                             }`}
                           />
                           <div>
@@ -518,10 +554,12 @@ export default function App() {
                               {d.status === 'revoked'
                                 ? 'Revoked'
                                 : d.online
-                                  ? `Connected · ${d.last_addr || 'unknown'}`
-                                  : d.last_seen_at
-                                    ? `Last seen ${new Date(d.last_seen_at).toLocaleString()}`
-                                    : 'Never connected'}
+                                  ? `Connected (WebSocket) · ${d.last_addr || 'unknown'}`
+                                  : recentlyActiveHttp
+                                    ? `HTTP active (${d.last_addr || 'unknown'}) · WebSocket not connected`
+                                    : d.last_seen_at
+                                      ? `Last seen ${new Date(d.last_seen_at).toLocaleString()}`
+                                      : 'Never connected'}
                             </div>
                           </div>
                         </div>
@@ -565,6 +603,12 @@ export default function App() {
                         </div>
                       </div>
 
+                      {recentlyActiveHttp && (
+                        <p className="mt-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+                          Device is syncing over HTTP, but its WebSocket is not connected. If behind a reverse proxy (Nginx), verify <code className="font-mono">Upgrade</code> and <code className="font-mono">Connection &quot;upgrade&quot;</code> headers are forwarded for <code className="font-mono">/api/v1/sync/events</code>.
+                        </p>
+                      )}
+
                       {d.folders.length > 0 && (
                         <div className="mt-3 flex flex-wrap gap-1.5 border-t border-slate-800/80 pt-2.5">
                           {d.folders.map((l) => (
@@ -578,7 +622,8 @@ export default function App() {
                         </div>
                       )}
                     </div>
-                  ))
+                    )
+                  })
                 )}
               </section>
             </div>

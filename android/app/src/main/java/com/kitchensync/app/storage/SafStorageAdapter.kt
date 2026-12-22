@@ -29,11 +29,19 @@ class SafStorageAdapter(private val resolver: ContentResolver) {
         treeUri: Uri,
         matcher: IgnoreMatcher,
         baseFiles: Map<String, FileState>,
+        onScanStatus: ((String) -> Unit)? = null,
     ): Pair<Map<String, FileState>, Map<String, SafFileRef>> {
         val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
         val states = mutableMapOf<String, FileState>()
         val refs = mutableMapOf<String, SafFileRef>()
-        walkDir(treeUri, rootDocId, "", matcher, baseFiles, states, refs)
+        var lastEmit = 0L
+        walkDir(treeUri, rootDocId, "", matcher, baseFiles, states, refs) { msg, force ->
+            val now = System.currentTimeMillis()
+            if (onScanStatus != null && (force || now - lastEmit >= 150L)) {
+                lastEmit = now
+                onScanStatus(msg)
+            }
+        }
         return states to refs
     }
 
@@ -45,6 +53,7 @@ class SafStorageAdapter(private val resolver: ContentResolver) {
         baseFiles: Map<String, FileState>,
         states: MutableMap<String, FileState>,
         refs: MutableMap<String, SafFileRef>,
+        emit: (String, Boolean) -> Unit,
     ) {
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
         val projection = arrayOf(
@@ -67,7 +76,8 @@ class SafStorageAdapter(private val resolver: ContentResolver) {
                 if (matcher.matches(relPath)) continue
 
                 if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-                    walkDir(treeUri, docId, relPath, matcher, baseFiles, states, refs)
+                    emit("Scanning directory $relPath (${states.size} files)...", false)
+                    walkDir(treeUri, docId, relPath, matcher, baseFiles, states, refs, emit)
                 } else {
                     val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
                     refs[relPath] = SafFileRef(relPath, docId, docUri, size, mtime)
@@ -75,8 +85,15 @@ class SafStorageAdapter(private val resolver: ContentResolver) {
                     val prev = baseFiles[relPath]
                     if (prev != null && prev.exists() && prev.size == size && prev.mtimeMs == mtime && prev.sha256.isNotEmpty()) {
                         states[relPath] = prev
+                        emit("Scanning local files (${states.size} checked)...", false)
                     } else {
-                        val sha = hashUri(docUri)
+                        emit("Hashing $relPath...", true)
+                        val sha = hashUri(docUri, size) { hashed ->
+                            if (size >= 4L * 1024L * 1024L) {
+                                val pct = ((hashed * 100L) / size.coerceAtLeast(1L)).toInt()
+                                emit("Hashing $relPath ($pct% of ${size / (1024 * 1024)} MB)...", false)
+                            }
+                        }
                         states[relPath] = FileState(
                             relPath = relPath,
                             size = size,
@@ -209,13 +226,24 @@ class SafStorageAdapter(private val resolver: ContentResolver) {
         return System.currentTimeMillis()
     }
 
-    private fun hashUri(docUri: Uri): String {
+    private fun hashUri(docUri: Uri, totalSize: Long = 0L, onHashed: ((Long) -> Unit)? = null): String {
         val md = MessageDigest.getInstance("SHA-256")
+        var totalRead = 0L
+        var lastReport = 0L
         openInputStream(docUri).use { raw ->
             DigestInputStream(raw, md).use { dis ->
                 val buf = ByteArray(64 * 1024)
-                while (dis.read(buf) >= 0) {
-                    // digest updates automatically
+                while (true) {
+                    val n = dis.read(buf)
+                    if (n < 0) break
+                    totalRead += n
+                    if (onHashed != null && totalSize >= 4L * 1024L * 1024L) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastReport >= 200L) {
+                            lastReport = now
+                            onHashed(totalRead)
+                        }
+                    }
                 }
             }
         }

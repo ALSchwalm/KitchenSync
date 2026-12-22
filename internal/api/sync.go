@@ -249,7 +249,7 @@ func (s *SyncHandler) handleDownloadFile(w http.ResponseWriter, r *http.Request,
 	w.Header().Set("X-File-Size", strconv.FormatInt(info.Size(), 10))
 
 	if s.Transfers != nil {
-		tid := s.Transfers.Start(dev.ID, dev.Name, folderID, relPath, "download", info.Size())
+		tid := s.Transfers.Start(dev.ID, dev.Name, folderID, relPath, "download", info.Size(), parseBatchHeaders(r))
 		defer s.Transfers.Finish(tid)
 		cw := &countingResponseWriter{ResponseWriter: w, tracker: s.Transfers, id: tid}
 		http.ServeContent(cw, r, filepath.Base(fullPath), info.ModTime(), f)
@@ -293,7 +293,7 @@ func (s *SyncHandler) handleUploadFile(w http.ResponseWriter, r *http.Request, d
 
 	var bodyReader = r.Body
 	if s.Transfers != nil {
-		tid := s.Transfers.Start(dev.ID, dev.Name, folderID, relPath, "upload", r.ContentLength)
+		tid := s.Transfers.Start(dev.ID, dev.Name, folderID, relPath, "upload", r.ContentLength, parseBatchHeaders(r))
 		defer s.Transfers.Finish(tid)
 		bodyReader = io.NopCloser(&countingReader{r: r.Body, tracker: s.Transfers, id: tid})
 	}
@@ -389,7 +389,7 @@ func (s *SyncHandler) handlePatchUpload(w http.ResponseWriter, r *http.Request, 
 
 	var bodyReader = r.Body
 	if s.Transfers != nil {
-		tid := s.Transfers.Start(dev.ID, dev.Name, folderID, uploadID, "upload", r.ContentLength)
+		tid := s.Transfers.Start(dev.ID, dev.Name, folderID, uploadID, "upload", r.ContentLength, parseBatchHeaders(r))
 		defer s.Transfers.Finish(tid)
 		bodyReader = io.NopCloser(&countingReader{r: r.Body, tracker: s.Transfers, id: tid})
 	}
@@ -586,6 +586,15 @@ func (s *SyncHandler) checkOptimisticBase(ctx context.Context, folderID, relPath
 		return fmt.Errorf("file changed on server (current %s, expected %s)", entry.SHA256, expectedBase)
 	}
 	return nil
+}
+
+func parseBatchHeaders(r *http.Request) BatchProgress {
+	var bp BatchProgress
+	bp.CompletedBytes, _ = strconv.ParseInt(r.Header.Get("X-Batch-Completed-Bytes"), 10, 64)
+	bp.TotalBytes, _ = strconv.ParseInt(r.Header.Get("X-Batch-Total-Bytes"), 10, 64)
+	bp.FileIndex, _ = strconv.Atoi(r.Header.Get("X-Batch-File-Index"))
+	bp.TotalFiles, _ = strconv.Atoi(r.Header.Get("X-Batch-Total-Files"))
+	return bp
 }
 
 func extractClientIP(r *http.Request) string {

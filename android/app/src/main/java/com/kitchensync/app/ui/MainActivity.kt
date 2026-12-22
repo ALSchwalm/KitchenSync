@@ -140,8 +140,10 @@ fun KitchenSyncApp() {
     var summaries by remember { mutableStateOf<Map<String, FolderSyncSummary>>(emptyMap()) }
     var logs by remember { mutableStateOf<List<LocalLogEntry>>(db.listLogs()) }
     var syncing by remember { mutableStateOf(false) }
+    var syncPhase by remember { mutableStateOf<String?>(null) }
     var activeTransfer by remember { mutableStateOf<TransferProgress?>(null) }
     var statusError by remember { mutableStateOf<String?>(null) }
+    var wsError by remember { mutableStateOf<String?>(null) }
     var pickingForFolderId by remember { mutableStateOf<String?>(null) }
     val syncInFlight = remember { AtomicBoolean(false) }
     val syncQueued = remember { AtomicBoolean(false) }
@@ -183,9 +185,13 @@ fun KitchenSyncApp() {
                                 continue
                             }
                             val sum = withContext(Dispatchers.IO) {
-                                manager.syncFolder(activeCreds, f, Uri.parse(map.treeUri)) { prog ->
-                                    activeTransfer = prog
-                                }
+                                manager.syncFolder(
+                                    creds = activeCreds,
+                                    folder = f,
+                                    treeUri = Uri.parse(map.treeUri),
+                                    onPhase = { phase -> scope.launch(Dispatchers.Main) { syncPhase = phase } },
+                                    onProgress = { prog -> scope.launch(Dispatchers.Main) { activeTransfer = prog } },
+                                )
                             }
                             newSums[f.folderId] = sum
                         }
@@ -200,6 +206,7 @@ fun KitchenSyncApp() {
             } finally {
                 if (runSync) syncInFlight.set(false)
                 activeTransfer = null
+                syncPhase = null
                 syncing = false
             }
         }
@@ -218,6 +225,8 @@ fun KitchenSyncApp() {
     }
 
     LaunchedEffect(activeCreds.deviceId) {
+        // Always fetch initial folder state over HTTP even if WebSocket fails.
+        refreshAll(runSync = false)
         var backoffMs = 2000L
         while (isActive) {
             val closed = CompletableDeferred<Unit>()
@@ -225,12 +234,20 @@ fun KitchenSyncApp() {
             try {
                 ws = client.connectWebSocket(
                     creds = activeCreds,
-                    onConnected = { isUp ->
+                    onConnected = { isUp, errDetail ->
                         online = isUp
                         if (isUp) {
+                            wsError = null
                             backoffMs = 2000L
                             refreshAll(runSync = true)
                         } else {
+                            if (!errDetail.isNullOrBlank()) {
+                                wsError = errDetail
+                                scope.launch(Dispatchers.IO) {
+                                    db.addLog("warn", "", "", errDetail)
+                                    logs = db.listLogs()
+                                }
+                            }
                             closed.complete(Unit)
                         }
                     },
@@ -256,11 +273,19 @@ fun KitchenSyncApp() {
             TopAppBar(
                 title = {
                     Column {
-                        Text("KitchenSync v0.1.5", fontWeight = FontWeight.Bold)
+                        Text("KitchenSync v0.1.8", fontWeight = FontWeight.Bold)
                         Text(
-                            text = if (online) "Connected · ${activeCreds.deviceName}" else "Offline · ${activeCreds.serverUrl}",
+                            text = when {
+                                online -> "Connected (Live) · ${activeCreds.deviceName}"
+                                wsError != null -> "Live push unavailable · ${activeCreds.serverUrl}"
+                                else -> "Connecting... · ${activeCreds.serverUrl}"
+                            },
                             fontSize = 12.sp,
-                            color = if (online) Color(0xFF34D399) else Color(0xFF94A3B8),
+                            color = when {
+                                online -> Color(0xFF34D399)
+                                wsError != null -> Color(0xFFFBBF24)
+                                else -> Color(0xFF94A3B8)
+                            },
                         )
                     }
                 },
@@ -308,7 +333,16 @@ fun KitchenSyncApp() {
                     colors = CardDefaults.cardColors(containerColor = Color(0xFF450A0A)),
                     modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
                 ) {
-                    Text(err, color = Color(0xFFFCA5A5), fontSize = 12.sp, modifier = Modifier.padding(12.dp))
+                    Text("Sync error: $err", color = Color(0xFFFCA5A5), fontSize = 12.sp, modifier = Modifier.padding(12.dp))
+                }
+            }
+
+            if (!online && wsError != null) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF451A03)),
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                ) {
+                    Text(wsError!!, color = Color(0xFFFDE68A), fontSize = 12.sp, modifier = Modifier.padding(12.dp))
                 }
             }
 
@@ -321,7 +355,7 @@ fun KitchenSyncApp() {
                 val issueCount = summaries.values.sumOf { it.blocked + it.conflicts + it.errors }
 
                 val (bannerBg, bannerFg, bannerText) = when {
-                    syncing -> Triple(Color(0xFF0C4A6E), Color(0xFF7DD3FC), "Syncing folders...")
+                    syncing -> Triple(Color(0xFF0C4A6E), Color(0xFF7DD3FC), syncPhase ?: "Syncing folders...")
                     statusError != null -> Triple(Color(0xFF450A0A), Color(0xFFFCA5A5), "Sync error — see details above")
                     folders.isEmpty() -> Triple(Color(0xFF1E293B), Color(0xFF94A3B8), "Connected — no folders shared yet")
                     issueCount > 0 -> Triple(Color(0xFF451A03), Color(0xFFFCD34D), "Attention needed: $issueCount file issue(s)")
@@ -334,22 +368,28 @@ fun KitchenSyncApp() {
                     colors = CardDefaults.cardColors(containerColor = bannerBg),
                     modifier = Modifier.fillMaxWidth().padding(bottom = 14.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(bannerText, color = bannerFg, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                        if (!syncing && (outOfSyncCount > 0 || issueCount > 0)) {
-                            TextButton(onClick = { refreshAll(runSync = true) }) {
-                                Text("Sync Now", color = bannerFg)
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(bannerText, color = bannerFg, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                            if (!syncing && (outOfSyncCount > 0 || issueCount > 0)) {
+                                TextButton(onClick = { refreshAll(runSync = true) }) {
+                                    Text("Sync Now", color = bannerFg)
+                                }
                             }
+                        }
+                        if (syncing && activeTransfer == null) {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                         }
                     }
                 }
 
                 activeTransfer?.let { tr ->
-                    val pct = if (tr.totalBytes > 0) (tr.bytesTransferred.toFloat() / tr.totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+                    val filePct = if (tr.totalBytes > 0) (tr.bytesTransferred.toFloat() / tr.totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+                    val batchPct = if (tr.batchTotalBytes > 0) (tr.batchCompletedBytes.toFloat() / tr.batchTotalBytes.toFloat()).coerceIn(0f, 1f) else filePct
                     val dirLabel = if (tr.direction == "download") "Downloading" else "Uploading"
                     Card(
                         colors = CardDefaults.cardColors(containerColor = Color(0xFF0C4A6E)),
@@ -361,11 +401,10 @@ fun KitchenSyncApp() {
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 Text(
-                                    "$dirLabel ${tr.relPath}",
+                                    "Overall (${tr.batchFileIndex}/${tr.batchTotalFiles} files)",
                                     color = Color.White,
                                     fontWeight = FontWeight.SemiBold,
                                     fontSize = 13.sp,
-                                    modifier = Modifier.weight(1f),
                                 )
                                 Text(
                                     "${formatAndroidBytes(tr.bytesPerSec)}/s",
@@ -376,13 +415,20 @@ fun KitchenSyncApp() {
                             }
                             Spacer(Modifier.height(6.dp))
                             LinearProgressIndicator(
-                                progress = { pct },
+                                progress = { batchPct },
                                 modifier = Modifier.fillMaxWidth(),
                             )
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                "${formatAndroidBytes(tr.bytesTransferred)} / ${formatAndroidBytes(tr.totalBytes)} (${(pct * 100).toInt()}%)",
+                                "${formatAndroidBytes(tr.batchCompletedBytes)} / ${formatAndroidBytes(tr.batchTotalBytes)} (${(batchPct * 100).toInt()}%)",
                                 color = Color(0xFFBAE6FD),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                "$dirLabel ${tr.relPath} (${formatAndroidBytes(tr.bytesTransferred)} / ${formatAndroidBytes(tr.totalBytes)})",
+                                color = Color(0xFFE0F2FE),
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 11.sp,
                             )
