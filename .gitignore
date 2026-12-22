@@ -1,0 +1,27 @@
+# Binaries
+/kitchensync-server
+/kitchensync-client
+*.exe
+*.db
+*.db-wal
+*.db-shm
+
+# Web UI build artifacts (built by Vite / Dockerfile)
+web/node_modules/
+web/dist/
+*.tsbuildinfo
+internal/webapi/dist/*
+!internal/webapi/dist/.gitkeep
+
+# Android build artifacts
+android/.gradle/
+android/local.properties
+android/build/
+android/app/build/
+android/.idea/
+*.apk
+*.aab
+
+# Local dev / test data
+/data/
+.env

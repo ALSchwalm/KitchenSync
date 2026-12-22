@@ -1,0 +1,9 @@
+.git
+.gitignore
+android/
+data/
+docs/
+kitchensync-server
+kitchensync-client
+web/node_modules/
+internal/webapi/dist/

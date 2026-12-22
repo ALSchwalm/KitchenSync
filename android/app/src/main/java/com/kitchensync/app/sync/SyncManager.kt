@@ -1,0 +1,220 @@
+package com.kitchensync.app.sync
+
+import android.content.Context
+import android.net.Uri
+import com.kitchensync.app.data.LocalDb
+import com.kitchensync.app.data.PairedCredentials
+import com.kitchensync.app.storage.SafStorageAdapter
+
+data class TransferProgress(
+    val folderId: String,
+    val relPath: String,
+    val direction: String, // "download" or "upload"
+    val bytesTransferred: Long,
+    val totalBytes: Long,
+    val bytesPerSec: Long,
+)
+
+data class FolderSyncSummary(
+    val downloaded: Int = 0,
+    val uploaded: Int = 0,
+    val deleted: Int = 0,
+    val conflicts: Int = 0,
+    val blocked: Int = 0,
+    val localOnly: Int = 0,
+    val errors: Int = 0,
+)
+
+class SyncManager(
+    context: Context,
+    private val db: LocalDb,
+    private val client: SyncClient,
+) {
+    private val saf = SafStorageAdapter(context.contentResolver)
+
+    fun syncFolder(
+        creds: PairedCredentials,
+        folder: RemoteFolderDto,
+        treeUri: Uri,
+        revertReceiveOnly: Boolean = false,
+        onProgress: ((TransferProgress?) -> Unit)? = null,
+    ): FolderSyncSummary {
+        if (folder.paused) return FolderSyncSummary()
+
+        val manifest = client.fetchManifest(creds, folder.folderId)
+        val remoteMap = manifest.entries.associate { e ->
+            e.relPath to FileState(
+                relPath = e.relPath,
+                size = e.size,
+                mtimeMs = e.mtimeNs / 1_000_000L,
+                sha256 = e.sha256,
+                deleted = e.deleted,
+            )
+        }
+
+        val baseMap = db.getBaseFiles(folder.folderId)
+        val matcher = IgnoreMatcher(folder.ignorePatterns)
+        val (localMap, safRefs) = saf.scanTree(treeUri, matcher, baseMap)
+        val mode = FolderMode.fromWire(folder.mode)
+        val actions = Reconciler.reconcile(baseMap, localMap, remoteMap, mode, creds.deviceName)
+
+        var down = 0
+        var up = 0
+        var del = 0
+        var conflicts = 0
+        var blocked = 0
+        var localOnly = 0
+        var errors = 0
+        val issues = mutableListOf<StatusIssueDto>()
+
+        for (act in actions) {
+            try {
+                when (act.type) {
+                    ActionType.UPDATE_BASE -> {
+                        if (act.local != null && act.local.exists()) {
+                            db.upsertBaseFile(folder.folderId, act.local)
+                        } else {
+                            db.deleteBaseFile(folder.folderId, act.relPath)
+                        }
+                    }
+
+                    ActionType.DOWNLOAD -> {
+                        val startedMs = System.currentTimeMillis()
+                        val total = act.remote!!.size
+                        val written = client.downloadFile(creds, folder.folderId, act.relPath) { stream ->
+                            saf.writeFile(treeUri, act.relPath, stream, act.remote.sha256) { bytes ->
+                                val elapsedSec = ((System.currentTimeMillis() - startedMs).coerceAtLeast(1L)) / 1000.0
+                                onProgress?.invoke(
+                                    TransferProgress(
+                                        folderId = folder.folderId,
+                                        relPath = act.relPath,
+                                        direction = "download",
+                                        bytesTransferred = bytes,
+                                        totalBytes = total,
+                                        bytesPerSec = (bytes / elapsedSec).toLong(),
+                                    )
+                                )
+                            }
+                        }
+                        onProgress?.invoke(null)
+                        db.upsertBaseFile(folder.folderId, written)
+                        db.addLog("info", folder.folderId, act.relPath, "Downloaded (${written.size} bytes)")
+                        down++
+                    }
+
+                    ActionType.DELETE_LOCAL -> {
+                        safRefs[act.relPath]?.let { saf.deleteFile(it.uri) }
+                        db.deleteBaseFile(folder.folderId, act.relPath)
+                        db.addLog("info", folder.folderId, act.relPath, "Deleted locally (removed on server)")
+                        del++
+                    }
+
+                    ActionType.UPLOAD -> {
+                        val ref = safRefs[act.relPath] ?: error("Missing SAF ref for ${act.relPath}")
+                        val baseSha = if (act.base != null && act.base.exists()) act.base.sha256 else "NONE"
+                        val startedMs = System.currentTimeMillis()
+                        val total = act.local!!.size
+                        client.uploadFile(
+                            creds,
+                            folder.folderId,
+                            act.relPath,
+                            act.local,
+                            baseSha,
+                            onBytesSent = { bytes ->
+                                val elapsedSec = ((System.currentTimeMillis() - startedMs).coerceAtLeast(1L)) / 1000.0
+                                onProgress?.invoke(
+                                    TransferProgress(
+                                        folderId = folder.folderId,
+                                        relPath = act.relPath,
+                                        direction = "upload",
+                                        bytesTransferred = bytes,
+                                        totalBytes = total,
+                                        bytesPerSec = (bytes / elapsedSec).toLong(),
+                                    )
+                                )
+                            },
+                        ) {
+                            saf.openInputStream(ref.uri)
+                        }
+                        onProgress?.invoke(null)
+                        db.upsertBaseFile(folder.folderId, act.local)
+                        db.addLog("info", folder.folderId, act.relPath, "Uploaded (${act.local.size} bytes)")
+                        up++
+                    }
+
+                    ActionType.DELETE_REMOTE -> {
+                        val baseSha = if (act.base != null && act.base.exists()) act.base.sha256 else "NONE"
+                        client.deleteRemote(creds, folder.folderId, act.relPath, baseSha)
+                        db.deleteBaseFile(folder.folderId, act.relPath)
+                        db.addLog("info", folder.folderId, act.relPath, "Deleted on server")
+                        del++
+                    }
+
+                    ActionType.CONFLICT -> {
+                        val conflictPath = act.conflictName!!
+                        val localRef = safRefs[act.relPath] ?: error("Missing SAF ref for conflict ${act.relPath}")
+                        // Copy local version to conflict file, upload it, then download remote version into original path.
+                        val confState = saf.openInputStream(localRef.uri).use { stream ->
+                            saf.writeFile(treeUri, conflictPath, stream, act.local!!.sha256)
+                        }
+                        val writtenRemote = client.downloadFile(creds, folder.folderId, act.relPath) { stream ->
+                            saf.writeFile(treeUri, act.relPath, stream, act.remote!!.sha256)
+                        }
+                        db.upsertBaseFile(folder.folderId, writtenRemote)
+                        // Upload conflict copy so server also sees it.
+                        val (_, freshRefs) = saf.scanTree(treeUri, matcher, mapOf(conflictPath to confState))
+                        freshRefs[conflictPath]?.let { confRef ->
+                            client.uploadFile(creds, folder.folderId, conflictPath, confState, "NONE") {
+                                saf.openInputStream(confRef.uri)
+                            }
+                            db.upsertBaseFile(folder.folderId, confState)
+                        }
+                        val msg = "Both sides modified; saved local copy as $conflictPath"
+                        db.addLog("warn", folder.folderId, act.relPath, msg)
+                        issues.add(StatusIssueDto(act.relPath, "conflict", msg))
+                        conflicts++
+                    }
+
+                    ActionType.LOCAL_CHANGE_BLOCKED -> {
+                        if (revertReceiveOnly) {
+                            if (act.remote != null && act.remote.exists()) {
+                                val written = client.downloadFile(creds, folder.folderId, act.relPath) { stream ->
+                                    saf.writeFile(treeUri, act.relPath, stream, act.remote.sha256)
+                                }
+                                db.upsertBaseFile(folder.folderId, written)
+                                db.addLog("info", folder.folderId, act.relPath, "Reverted local change to server version")
+                                down++
+                            } else {
+                                safRefs[act.relPath]?.let { saf.deleteFile(it.uri) }
+                                db.deleteBaseFile(folder.folderId, act.relPath)
+                                db.addLog("info", folder.folderId, act.relPath, "Removed extra local file (Receive Only revert)")
+                                del++
+                            }
+                        } else {
+                            blocked++
+                            issues.add(StatusIssueDto(act.relPath, "local_change_blocked", act.reason))
+                            db.addLog("warn", folder.folderId, act.relPath, act.reason)
+                        }
+                    }
+
+                    ActionType.LOCAL_ONLY_FILE -> {
+                        // Local-only files in Server -> Device mode are not conflicts or server errors.
+                        localOnly++
+                    }
+
+                    ActionType.REMOTE_DIVERGED_IGNORED -> {
+                        // Expected in Send Only (Device -> Server) mode: server changes are intentionally not downloaded.
+                    }
+                }
+            } catch (e: Exception) {
+                errors++
+                val msg = e.message ?: e.javaClass.simpleName
+                issues.add(StatusIssueDto(act.relPath, "error", msg))
+                db.addLog("error", folder.folderId, act.relPath, msg)
+            }
+        }
+
+        client.reportStatus(creds, folder.folderId, manifest.currentSeq, issues)
+        return FolderSyncSummary(down, up, del, conflicts, blocked, localOnly, errors)
+    }
+}
