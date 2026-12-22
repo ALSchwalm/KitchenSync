@@ -2,6 +2,8 @@ package syncengine
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"io/fs"
 	"os"
@@ -10,6 +12,23 @@ import (
 
 	"kitchensync/internal/db"
 )
+
+// CheckDirAccess verifies whether dirPath is readable and writable by the current process.
+func CheckDirAccess(dirPath string) (readErr error, writeErr error) {
+	if _, err := os.ReadDir(dirPath); err != nil {
+		return err, err
+	}
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	probe := filepath.Join(dirPath, ".kitchensync-tmp-probe-"+hex.EncodeToString(b[:]))
+	f, err := os.OpenFile(probe, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	_ = f.Close()
+	_ = os.Remove(probe)
+	return nil, nil
+}
 
 type ScanResult struct {
 	AddedOrUpdated int
@@ -61,8 +80,51 @@ func (m *Manager) ScanFolder(ctx context.Context, folderID string) (ScanResult, 
 		return ScanResult{CurrentSeq: folder.CurrentSeq}, nil
 	}
 
+	var serverIssues []db.DeviceFileStatus
+
 	if err := os.MkdirAll(folder.Path, 0o755); err != nil {
+		msg := fmt.Sprintf("Server cannot access/create folder %s: %v", folder.Path, err)
+		serverIssues = append(serverIssues, db.DeviceFileStatus{
+			RelPath:      "(folder)",
+			State:        "permission_error",
+			ErrorMessage: msg,
+		})
+		_ = m.store.ReplaceServerFolderIssues(ctx, folderID, serverIssues)
+		_, _ = m.store.AddEvent(ctx, "error", "", folderID, "", msg)
 		return ScanResult{}, fmt.Errorf("ensure folder dir %s: %w", folder.Path, err)
+	}
+
+	readErr, writeErr := CheckDirAccess(folder.Path)
+	if readErr != nil {
+		msg := fmt.Sprintf("Server does not have read permission for %s: %v", folder.Path, readErr)
+		serverIssues = append(serverIssues, db.DeviceFileStatus{
+			RelPath:      "(folder)",
+			State:        "permission_error",
+			ErrorMessage: msg,
+		})
+		_ = m.store.ReplaceServerFolderIssues(ctx, folderID, serverIssues)
+		_, _ = m.store.AddEvent(ctx, "error", "", folderID, "", msg)
+		return ScanResult{CurrentSeq: folder.CurrentSeq}, nil
+	}
+	if writeErr != nil {
+		// Only flag read-only as an issue if any shared device is allowed to upload (send_receive or send_only).
+		links, _ := m.store.ListDevicesForFolder(ctx, folderID)
+		needsWrite := false
+		for _, l := range links {
+			if l.Mode != db.ModeReceiveOnly {
+				needsWrite = true
+				break
+			}
+		}
+		if needsWrite {
+			msg := fmt.Sprintf("Server cannot write to %s (uploads from devices will fail): %v", folder.Path, writeErr)
+			serverIssues = append(serverIssues, db.DeviceFileStatus{
+				RelPath:      "(folder)",
+				State:        "permission_error",
+				ErrorMessage: msg,
+			})
+			_, _ = m.store.AddEvent(ctx, "warn", "", folderID, "", msg)
+		}
 	}
 
 	existingList, currentSeq, err := m.store.ListFileEntries(ctx, folderID, 0)
@@ -81,6 +143,17 @@ func (m *Manager) ScanFolder(ctx context.Context, folderID string) (ScanResult, 
 
 	err = filepath.WalkDir(folder.Path, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			rel := "(folder)"
+			if r, rerr := filepath.Rel(folder.Path, p); rerr == nil && r != "." {
+				rel = filepath.ToSlash(r)
+			}
+			msg := fmt.Sprintf("Server cannot read %s: %v", rel, walkErr)
+			serverIssues = append(serverIssues, db.DeviceFileStatus{
+				RelPath:      rel,
+				State:        "permission_error",
+				ErrorMessage: msg,
+			})
+			_, _ = m.store.AddEvent(ctx, "error", "", folderID, rel, msg)
 			return nil
 		}
 		if ctx.Err() != nil {
@@ -112,6 +185,13 @@ func (m *Manager) ScanFolder(ctx context.Context, folderID string) (ScanResult, 
 
 		info, err := d.Info()
 		if err != nil {
+			msg := fmt.Sprintf("Server cannot stat %s: %v", rel, err)
+			serverIssues = append(serverIssues, db.DeviceFileStatus{
+				RelPath:      rel,
+				State:        "permission_error",
+				ErrorMessage: msg,
+			})
+			_, _ = m.store.AddEvent(ctx, "error", "", folderID, rel, msg)
 			return nil
 		}
 		seen[rel] = struct{}{}
@@ -124,7 +204,13 @@ func (m *Manager) ScanFolder(ctx context.Context, folderID string) (ScanResult, 
 
 		sha, actualSize, err := HashFile(p)
 		if err != nil {
-			_, _ = m.store.AddEvent(ctx, "error", "", folderID, rel, fmt.Sprintf("Failed to hash file on server: %v", err))
+			msg := fmt.Sprintf("Server cannot read file %s: %v", rel, err)
+			serverIssues = append(serverIssues, db.DeviceFileStatus{
+				RelPath:      rel,
+				State:        "permission_error",
+				ErrorMessage: msg,
+			})
+			_, _ = m.store.AddEvent(ctx, "error", "", folderID, rel, msg)
 			return nil
 		}
 
@@ -178,6 +264,8 @@ func (m *Manager) ScanFolder(ctx context.Context, folderID string) (ScanResult, 
 			res.CurrentSeq = seq
 		}
 	}
+
+	_ = m.store.ReplaceServerFolderIssues(ctx, folderID, serverIssues)
 
 	if (res.AddedOrUpdated > 0 || res.Deleted > 0) && m.onChange != nil {
 		m.onChange(folderID, res.CurrentSeq)

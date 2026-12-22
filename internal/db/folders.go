@@ -197,12 +197,20 @@ func (s *Store) GetFolderStats(ctx context.Context, folderID string) (FolderStat
 	if err != nil {
 		return FolderStats{}, err
 	}
+	var devIssues, srvIssues int64
 	err = s.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM device_file_status WHERE folder_id = ? AND state != 'synced'`,
-		folderID).Scan(&st.IssueCount)
+		folderID).Scan(&devIssues)
 	if err != nil {
 		return FolderStats{}, err
 	}
+	err = s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM server_folder_issues WHERE folder_id = ?`,
+		folderID).Scan(&srvIssues)
+	if err != nil {
+		return FolderStats{}, err
+	}
+	st.IssueCount = devIssues + srvIssues
 	return st, nil
 }
 

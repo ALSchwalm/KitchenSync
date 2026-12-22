@@ -83,6 +83,15 @@ CREATE TABLE IF NOT EXISTS device_file_status (
 
 CREATE INDEX IF NOT EXISTS idx_device_file_status_folder ON device_file_status(folder_id, state);
 
+CREATE TABLE IF NOT EXISTS server_folder_issues (
+	folder_id TEXT NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+	rel_path TEXT NOT NULL,
+	state TEXT NOT NULL,
+	error_message TEXT NOT NULL DEFAULT '',
+	updated_at INTEGER NOT NULL,
+	PRIMARY KEY (folder_id, rel_path)
+);
+
 CREATE TABLE IF NOT EXISTS events (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	timestamp INTEGER NOT NULL,

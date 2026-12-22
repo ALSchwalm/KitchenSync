@@ -122,13 +122,39 @@ func (s *Store) ReplaceDeviceFileStatuses(ctx context.Context, deviceID, folderI
 	return tx.Commit()
 }
 
+func (s *Store) ReplaceServerFolderIssues(ctx context.Context, folderID string, issues []DeviceFileStatus) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM server_folder_issues WHERE folder_id = ?`, folderID); err != nil {
+		return err
+	}
+	now := time.Now().UTC().Unix()
+	for _, iss := range issues {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR REPLACE INTO server_folder_issues (folder_id, rel_path, state, error_message, updated_at)
+			VALUES (?, ?, ?, ?, ?)`,
+			folderID, iss.RelPath, iss.State, iss.ErrorMessage, now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func (s *Store) ListDeviceFileStatuses(ctx context.Context, folderID string) ([]DeviceFileStatus, error) {
 	rows, err := s.db.QueryContext(ctx, `
+		SELECT 'server' AS device_id, 'Server' AS device_name, folder_id, rel_path, state, error_message, updated_at
+		FROM server_folder_issues
+		WHERE folder_id = ?
+		UNION ALL
 		SELECT dfs.device_id, d.name, dfs.folder_id, dfs.rel_path, dfs.state, dfs.error_message, dfs.updated_at
 		FROM device_file_status dfs
 		JOIN devices d ON d.id = dfs.device_id
 		WHERE dfs.folder_id = ?
-		ORDER BY dfs.updated_at DESC`, folderID)
+		ORDER BY updated_at DESC`, folderID, folderID)
 	if err != nil {
 		return nil, err
 	}
