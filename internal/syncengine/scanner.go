@@ -2,32 +2,20 @@ package syncengine
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"kitchensync/internal/db"
 )
 
-// CheckDirAccess verifies whether dirPath is readable and writable by the current process.
-func CheckDirAccess(dirPath string) (readErr error, writeErr error) {
-	if _, err := os.ReadDir(dirPath); err != nil {
-		return err, err
-	}
-	var b [6]byte
-	_, _ = rand.Read(b[:])
-	probe := filepath.Join(dirPath, ".kitchensync-tmp-probe-"+hex.EncodeToString(b[:]))
-	f, err := os.OpenFile(probe, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	_ = f.Close()
-	_ = os.Remove(probe)
-	return nil, nil
+// CheckDirReadable verifies whether dirPath can be read by the current process without writing anything to disk.
+func CheckDirReadable(dirPath string) error {
+	_, err := os.ReadDir(dirPath)
+	return err
 }
 
 type ScanResult struct {
@@ -37,8 +25,9 @@ type ScanResult struct {
 }
 
 type Manager struct {
-	store    *db.Store
-	onChange func(folderID string, seq int64)
+	store          *db.Store
+	onChange       func(folderID string, seq int64)
+	rescanInterval time.Duration
 
 	mu       sync.Mutex
 	scanLock map[string]*sync.Mutex
@@ -52,6 +41,11 @@ func NewManager(store *db.Store, onChange func(folderID string, seq int64)) *Man
 		scanLock: make(map[string]*sync.Mutex),
 		watchers: make(map[string]*folderWatcher),
 	}
+}
+
+// SetRescanInterval configures an optional periodic safety rescan (0 disables polling for HDD spindown).
+func (m *Manager) SetRescanInterval(d time.Duration) {
+	m.rescanInterval = d
 }
 
 func (m *Manager) folderMu(folderID string) *sync.Mutex {
@@ -94,8 +88,7 @@ func (m *Manager) ScanFolder(ctx context.Context, folderID string) (ScanResult, 
 		return ScanResult{}, fmt.Errorf("ensure folder dir %s: %w", folder.Path, err)
 	}
 
-	readErr, writeErr := CheckDirAccess(folder.Path)
-	if readErr != nil {
+	if readErr := CheckDirReadable(folder.Path); readErr != nil {
 		msg := fmt.Sprintf("Server does not have read permission for %s: %v", folder.Path, readErr)
 		serverIssues = append(serverIssues, db.DeviceFileStatus{
 			RelPath:      "(folder)",
@@ -105,26 +98,6 @@ func (m *Manager) ScanFolder(ctx context.Context, folderID string) (ScanResult, 
 		_ = m.store.ReplaceServerFolderIssues(ctx, folderID, serverIssues)
 		_, _ = m.store.AddEvent(ctx, "error", "", folderID, "", msg)
 		return ScanResult{CurrentSeq: folder.CurrentSeq}, nil
-	}
-	if writeErr != nil {
-		// Only flag read-only as an issue if any shared device is allowed to upload (send_receive or send_only).
-		links, _ := m.store.ListDevicesForFolder(ctx, folderID)
-		needsWrite := false
-		for _, l := range links {
-			if l.Mode != db.ModeReceiveOnly {
-				needsWrite = true
-				break
-			}
-		}
-		if needsWrite {
-			msg := fmt.Sprintf("Server cannot write to %s (uploads from devices will fail): %v", folder.Path, writeErr)
-			serverIssues = append(serverIssues, db.DeviceFileStatus{
-				RelPath:      "(folder)",
-				State:        "permission_error",
-				ErrorMessage: msg,
-			})
-			_, _ = m.store.AddEvent(ctx, "warn", "", folderID, "", msg)
-		}
 	}
 
 	existingList, currentSeq, err := m.store.ListFileEntries(ctx, folderID, 0)

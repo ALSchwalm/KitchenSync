@@ -2,6 +2,7 @@ package syncengine
 
 import (
 	"context"
+	"fmt"
 	"io/fs"
 	"log"
 	"path/filepath"
@@ -14,7 +15,7 @@ type folderWatcher struct {
 	cancel context.CancelFunc
 }
 
-// StartWatching starts an fsnotify watcher + periodic safety rescan for a folder.
+// StartWatching starts an fsnotify watcher (with zero idle disk I/O) and an optional periodic rescan if configured.
 func (m *Manager) StartWatching(ctx context.Context, folderID string) error {
 	folder, err := m.store.GetFolder(ctx, folderID)
 	if err != nil {
@@ -30,6 +31,7 @@ func (m *Manager) StartWatching(ctx context.Context, folderID string) error {
 
 	matcher := NewIgnoreMatcher(folder.IgnorePatterns)
 	addDirs := func(root string) {
+		watchErrLogged := false
 		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 			if err != nil || !d.IsDir() {
 				return nil
@@ -41,7 +43,12 @@ func (m *Manager) StartWatching(ctx context.Context, folderID string) error {
 					}
 				}
 			}
-			_ = watcher.Add(p)
+			if werr := watcher.Add(p); werr != nil && !watchErrLogged {
+				watchErrLogged = true
+				msg := fmt.Sprintf("Filesystem watcher failed on %s (check fs.inotify.max_user_watches or permissions): %v", p, werr)
+				log.Print(msg)
+				_, _ = m.store.AddEvent(ctx, "error", "", folderID, "", msg)
+			}
 			return nil
 		})
 	}
@@ -56,8 +63,22 @@ func (m *Manager) StartWatching(ctx context.Context, folderID string) error {
 		defer watcher.Close()
 		var debounce *time.Timer
 		var debounceCh <-chan time.Time
-		periodic := time.NewTicker(60 * time.Second)
-		defer periodic.Stop()
+
+		var periodicCh <-chan time.Time
+		if m.rescanInterval > 0 {
+			periodic := time.NewTicker(m.rescanInterval)
+			defer periodic.Stop()
+			periodicCh = periodic.C
+		}
+
+		scheduleScan := func() {
+			if debounce == nil {
+				debounce = time.NewTimer(500 * time.Millisecond)
+				debounceCh = debounce.C
+			} else {
+				debounce.Reset(500 * time.Millisecond)
+			}
+		}
 
 		triggerScan := func() {
 			if _, err := m.ScanFolder(wCtx, folderID); err != nil && wCtx.Err() == nil {
@@ -79,22 +100,20 @@ func (m *Manager) StartWatching(ctx context.Context, folderID string) error {
 				if ev.Op&fsnotify.Create != 0 {
 					addDirs(ev.Name)
 				}
-				if debounce == nil {
-					debounce = time.NewTimer(500 * time.Millisecond)
-					debounceCh = debounce.C
-				} else {
-					debounce.Reset(500 * time.Millisecond)
-				}
+				scheduleScan()
 			case err, ok := <-watcher.Errors:
 				if !ok {
 					return
 				}
+				msg := fmt.Sprintf("Filesystem watcher error (scheduling safety rescan): %v", err)
 				log.Printf("fsnotify error (%s): %v", folderID, err)
+				_, _ = m.store.AddEvent(wCtx, "warn", "", folderID, "", msg)
+				scheduleScan()
 			case <-debounceCh:
 				debounce = nil
 				debounceCh = nil
 				triggerScan()
-			case <-periodic.C:
+			case <-periodicCh:
 				triggerScan()
 			}
 		}

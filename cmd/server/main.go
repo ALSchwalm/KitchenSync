@@ -22,6 +22,7 @@ func main() {
 	adminListen := flag.String("admin-listen", envOr("KITCHENSYNC_ADMIN_LISTEN", ""), "Optional separate listen address for Admin Web UI (if empty, served on --listen)")
 	dataDir := flag.String("data-dir", envOr("KITCHENSYNC_DATA_DIR", "./data"), "Directory for SQLite DB and temporary uploads")
 	publicURL := flag.String("public-url", envOr("KITCHENSYNC_PUBLIC_URL", ""), "Public URL behind reverse proxy used for QR pairing codes (e.g. https://sync.example.com)")
+	rescanIntervalStr := flag.String("rescan-interval", envOr("KITCHENSYNC_RESCAN_INTERVAL", "0"), "Optional periodic rescan interval (e.g. 6h for NFS/SMB; 0 disables polling to allow HDD spindown)")
 	flag.Parse()
 
 	dbPath := filepath.Join(*dataDir, "kitchensync.db")
@@ -43,6 +44,14 @@ func main() {
 		hub.NotifyFolderUpdated(context.Background(), folderID, seq, "")
 		sse.Broadcast("folders_changed", map[string]any{"folder_id": folderID, "seq": seq})
 	})
+	if *rescanIntervalStr != "" && *rescanIntervalStr != "0" {
+		if d, err := time.ParseDuration(*rescanIntervalStr); err == nil && d > 0 {
+			mgr.SetRescanInterval(d)
+			log.Printf("Periodic safety rescan enabled: %s", d)
+		} else {
+			log.Fatalf("invalid --rescan-interval %q: %v", *rescanIntervalStr, err)
+		}
+	}
 	defer mgr.StopAll()
 
 	// Start watchers and initial scan for existing folders.

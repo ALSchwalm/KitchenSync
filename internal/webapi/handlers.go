@@ -351,7 +351,7 @@ func (a *AdminHandler) handleCreateFolder(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("cannot access/create path: %v", err)})
 		return
 	}
-	if readErr, _ := syncengine.CheckDirAccess(req.Path); readErr != nil {
+	if readErr := syncengine.CheckDirReadable(req.Path); readErr != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("server cannot read directory: %v", readErr)})
 		return
 	}
