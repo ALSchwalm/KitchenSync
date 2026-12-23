@@ -65,12 +65,12 @@ class SyncManager(
 
         val baseMap = db.getBaseFiles(folder.folderId)
         val matcher = IgnoreMatcher(folder.ignorePatterns)
+        val mode = FolderMode.fromWire(folder.mode)
         onPhase?.invoke("${folder.label}: Scanning local folder...")
-        val (localMap, safRefs) = saf.scanTree(treeUri, matcher, baseMap) { msg ->
+        val (localMap, safRefs) = saf.scanTree(treeUri, matcher, baseMap, remoteMap, mode) { msg ->
             onPhase?.invoke("${folder.label}: $msg")
         }
         onPhase?.invoke("${folder.label}: Comparing ${localMap.size} local vs ${remoteMap.size} server entries...")
-        val mode = FolderMode.fromWire(folder.mode)
         val actions = Reconciler.reconcile(baseMap, localMap, remoteMap, mode, creds.deviceName)
 
         var down = 0

@@ -4,11 +4,13 @@ import android.content.ContentResolver
 import android.net.Uri
 import android.provider.DocumentsContract
 import com.kitchensync.app.sync.FileState
+import com.kitchensync.app.sync.FolderMode
 import com.kitchensync.app.sync.IgnoreMatcher
 import java.io.IOException
 import java.io.InputStream
 import java.security.DigestInputStream
 import java.security.MessageDigest
+import kotlin.math.abs
 
 data class SafFileRef(
     val relPath: String,
@@ -29,13 +31,15 @@ class SafStorageAdapter(private val resolver: ContentResolver) {
         treeUri: Uri,
         matcher: IgnoreMatcher,
         baseFiles: Map<String, FileState>,
+        remoteFiles: Map<String, FileState> = emptyMap(),
+        mode: FolderMode = FolderMode.SEND_RECEIVE,
         onScanStatus: ((String) -> Unit)? = null,
     ): Pair<Map<String, FileState>, Map<String, SafFileRef>> {
         val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
         val states = mutableMapOf<String, FileState>()
         val refs = mutableMapOf<String, SafFileRef>()
         var lastEmit = 0L
-        walkDir(treeUri, rootDocId, "", matcher, baseFiles, states, refs) { msg, force ->
+        walkDir(treeUri, rootDocId, "", matcher, baseFiles, remoteFiles, mode, states, refs) { msg, force ->
             val now = System.currentTimeMillis()
             if (onScanStatus != null && (force || now - lastEmit >= 150L)) {
                 lastEmit = now
@@ -51,6 +55,8 @@ class SafStorageAdapter(private val resolver: ContentResolver) {
         prefix: String,
         matcher: IgnoreMatcher,
         baseFiles: Map<String, FileState>,
+        remoteFiles: Map<String, FileState>,
+        mode: FolderMode,
         states: MutableMap<String, FileState>,
         refs: MutableMap<String, SafFileRef>,
         emit: (String, Boolean) -> Unit,
@@ -77,14 +83,36 @@ class SafStorageAdapter(private val resolver: ContentResolver) {
 
                 if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
                     emit("Scanning directory $relPath (${states.size} files)...", false)
-                    walkDir(treeUri, docId, relPath, matcher, baseFiles, states, refs, emit)
+                    walkDir(treeUri, docId, relPath, matcher, baseFiles, remoteFiles, mode, states, refs, emit)
                 } else {
                     val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
                     refs[relPath] = SafFileRef(relPath, docId, docUri, size, mtime)
 
                     val prev = baseFiles[relPath]
-                    if (prev != null && prev.exists() && prev.size == size && prev.mtimeMs == mtime && prev.sha256.isNotEmpty()) {
+                    val remote = remoteFiles[relPath]
+                    if (prev != null && prev.exists() && prev.size == size && abs(prev.mtimeMs - mtime) <= 2000L && prev.sha256.isNotEmpty()) {
+                        // Fast path: unchanged since last sync.
                         states[relPath] = prev
+                        emit("Scanning local files (${states.size} checked)...", false)
+                    } else if (prev == null && remote != null && remote.exists() && remote.size == size && abs(remote.mtimeMs - mtime) <= 2000L && remote.sha256.isNotEmpty()) {
+                        // Fast initial-sync path: size and mtime already match the server's record.
+                        states[relPath] = FileState(
+                            relPath = relPath,
+                            size = size,
+                            mtimeMs = mtime,
+                            sha256 = remote.sha256,
+                            deleted = false,
+                        )
+                        emit("Matched ${states.size} existing files by size & timestamp...", false)
+                    } else if (mode == FolderMode.RECEIVE_ONLY && (remote == null || !remote.exists())) {
+                        // Local-only file in Server -> Device mode: never uploaded, no need to hash.
+                        states[relPath] = FileState(
+                            relPath = relPath,
+                            size = size,
+                            mtimeMs = mtime,
+                            sha256 = "local-only",
+                            deleted = false,
+                        )
                         emit("Scanning local files (${states.size} checked)...", false)
                     } else {
                         emit("Hashing $relPath...", true)

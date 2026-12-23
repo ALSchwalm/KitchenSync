@@ -162,7 +162,7 @@ fun KitchenSyncApp() {
             TopAppBar(
                 title = {
                     Column {
-                        Text("KitchenSync v0.1.9", fontWeight = FontWeight.Bold)
+                        Text("KitchenSync v0.1.10", fontWeight = FontWeight.Bold)
                         Text(
                             text = when {
                                 !uiState.serviceRunning -> "Stopped · Tap Start to resume"
