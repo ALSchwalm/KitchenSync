@@ -226,7 +226,23 @@ class SyncForegroundService : Service() {
     }
 
     private fun triggerSync(runSync: Boolean) {
-        if (runSync && !syncInFlight.compareAndSet(false, true)) {
+        if (!runSync) {
+            // Lightweight folder list refresh without interfering with an active sync's UI state.
+            scope.launch {
+                try {
+                    val creds = prefs.getCredentials() ?: return@launch
+                    val remoteFolders = client.listFolders(creds)
+                    val currentMaps = db.getFolderMappings()
+                    SyncRuntime.update { it.copy(folders = remoteFolders, mappings = currentMaps, logs = db.listLogs()) }
+                } catch (e: Exception) {
+                    if (!syncInFlight.get()) {
+                        SyncRuntime.update { it.copy(statusError = e.message ?: e.javaClass.simpleName) }
+                    }
+                }
+            }
+            return
+        }
+        if (!syncInFlight.compareAndSet(false, true)) {
             syncQueued.set(true)
             return
         }
@@ -242,57 +258,54 @@ class SyncForegroundService : Service() {
                     val currentMaps = db.getFolderMappings()
                     SyncRuntime.update { it.copy(folders = remoteFolders, mappings = currentMaps) }
 
-                    if (runSync) {
-                        val newSums = SyncRuntime.state.value.summaries.toMutableMap()
-                        for (f in remoteFolders) {
-                            val map = currentMaps[f.folderId]?.takeIf { it.treeUri.startsWith("content://") }
-                            if (map == null) {
-                                client.reportStatus(
-                                    creds,
-                                    f.folderId,
-                                    -1L,
-                                    listOf(
-                                        StatusIssueDto(
-                                            relPath = "(folder)",
-                                            state = "unmapped",
-                                            errorMessage = "Tap 'Pick Local Folder' on ${creds.deviceName} to choose where to store this folder",
-                                        )
-                                    ),
-                                )
-                                continue
-                            }
-                            val sum = manager.syncFolder(
-                                creds = creds,
-                                folder = f,
-                                treeUri = Uri.parse(map.treeUri),
-                                onPhase = { phase ->
-                                    SyncRuntime.update { it.copy(syncPhase = phase) }
-                                    if (!phase.isNullOrBlank()) updateNotification(phase, force = false)
-                                },
-                                onProgress = { prog ->
-                                    SyncRuntime.update { it.copy(activeTransfer = prog) }
-                                    if (prog != null) {
-                                        val pct = if (prog.batchTotalBytes > 0) {
-                                            ((prog.batchCompletedBytes * 100L) / prog.batchTotalBytes).toInt()
-                                        } else 0
-                                        updateNotification(
-                                            "Syncing ${prog.batchFileIndex}/${prog.batchTotalFiles} ($pct%) · ${prog.relPath}",
-                                            force = false,
-                                        )
-                                    }
-                                },
+                    val newSums = SyncRuntime.state.value.summaries.toMutableMap()
+                    for (f in remoteFolders) {
+                        val map = currentMaps[f.folderId]?.takeIf { it.treeUri.startsWith("content://") }
+                        if (map == null) {
+                            client.reportStatus(
+                                creds,
+                                f.folderId,
+                                -1L,
+                                listOf(
+                                    StatusIssueDto(
+                                        relPath = "(folder)",
+                                        state = "unmapped",
+                                        errorMessage = "Tap 'Pick Local Folder' on ${creds.deviceName} to choose where to store this folder",
+                                    )
+                                ),
                             )
-                            newSums[f.folderId] = sum
+                            continue
                         }
-                        val refreshed = client.listFolders(creds)
-                        SyncRuntime.update { it.copy(summaries = newSums, folders = refreshed) }
+                        val sum = manager.syncFolder(
+                            creds = creds,
+                            folder = f,
+                            treeUri = Uri.parse(map.treeUri),
+                            onPhase = { phase ->
+                                SyncRuntime.update { it.copy(syncPhase = phase) }
+                                if (!phase.isNullOrBlank()) updateNotification(phase, force = false)
+                            },
+                            onProgress = { prog ->
+                                SyncRuntime.update { it.copy(activeTransfer = prog) }
+                                if (prog != null) {
+                                    val pct = if (prog.batchTotalBytes > 0) {
+                                        ((prog.batchCompletedBytes * 100L) / prog.batchTotalBytes).toInt()
+                                    } else 0
+                                    updateNotification(
+                                        "Syncing ${prog.batchFileIndex}/${prog.batchTotalFiles} ($pct%) · ${prog.relPath}",
+                                        force = false,
+                                    )
+                                }
+                            },
+                        )
+                        newSums[f.folderId] = sum
                     }
-                    SyncRuntime.update { it.copy(logs = db.listLogs()) }
-                } while (runSync && syncQueued.get())
+                    val refreshed = client.listFolders(creds)
+                    SyncRuntime.update { it.copy(summaries = newSums, folders = refreshed, logs = db.listLogs()) }
+                } while (syncQueued.get())
             } catch (e: Exception) {
                 SyncRuntime.update { it.copy(statusError = e.message ?: e.javaClass.simpleName) }
             } finally {
-                if (runSync) syncInFlight.set(false)
+                syncInFlight.set(false)
                 SyncRuntime.update { it.copy(syncing = false, syncPhase = null, activeTransfer = null) }
                 val idleMsg = if (SyncRuntime.state.value.online) "Connected · All synced" else "Idle · Offline"
                 updateNotification(idleMsg, force = true)
