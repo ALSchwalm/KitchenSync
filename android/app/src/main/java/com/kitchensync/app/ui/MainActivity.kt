@@ -1,7 +1,8 @@
 package com.kitchensync.app.ui
 
+import android.Manifest
 import android.content.Intent
-import android.net.Uri
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -35,8 +36,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -51,6 +52,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
@@ -58,25 +60,15 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
-import com.kitchensync.app.data.FolderMapping
 import com.kitchensync.app.data.LocalDb
-import com.kitchensync.app.data.LocalLogEntry
 import com.kitchensync.app.data.PairedCredentials
 import com.kitchensync.app.data.SecurePrefs
-import com.kitchensync.app.sync.FolderSyncSummary
-import com.kitchensync.app.sync.RemoteFolderDto
 import com.kitchensync.app.sync.SyncClient
-import com.kitchensync.app.sync.SyncManager
+import com.kitchensync.app.sync.SyncRuntime
 import com.kitchensync.app.sync.SyncWorker
-import com.kitchensync.app.sync.TransferProgress
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.WebSocket
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.TimeUnit
 
 class MainActivity : ComponentActivity() {
@@ -116,10 +108,17 @@ fun KitchenSyncApp() {
     val prefs = remember { SecurePrefs(context) }
     val db = remember { LocalDb(context) }
     val client = remember { SyncClient() }
-    val manager = remember { SyncManager(context, db, client) }
-    val scope = rememberCoroutineScope()
+    val uiState by SyncRuntime.state.collectAsState()
 
     var creds by remember { mutableStateOf(prefs.getCredentials()) }
+
+    val notifPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { _ -> }
+
+    LaunchedEffect(uiState.revoked) {
+        if (uiState.revoked) {
+            creds = null
+        }
+    }
 
     if (creds == null) {
         PairingScreen(
@@ -134,81 +133,16 @@ fun KitchenSyncApp() {
 
     val activeCreds = creds!!
     var tab by remember { mutableIntStateOf(0) }
-    var online by remember { mutableStateOf(false) }
-    var folders by remember { mutableStateOf<List<RemoteFolderDto>>(emptyList()) }
-    var mappings by remember { mutableStateOf<Map<String, FolderMapping>>(db.getFolderMappings()) }
-    var summaries by remember { mutableStateOf<Map<String, FolderSyncSummary>>(emptyMap()) }
-    var logs by remember { mutableStateOf<List<LocalLogEntry>>(db.listLogs()) }
-    var syncing by remember { mutableStateOf(false) }
-    var syncPhase by remember { mutableStateOf<String?>(null) }
-    var activeTransfer by remember { mutableStateOf<TransferProgress?>(null) }
-    var statusError by remember { mutableStateOf<String?>(null) }
-    var wsError by remember { mutableStateOf<String?>(null) }
     var pickingForFolderId by remember { mutableStateOf<String?>(null) }
-    val syncInFlight = remember { AtomicBoolean(false) }
-    val syncQueued = remember { AtomicBoolean(false) }
 
-    fun refreshAll(runSync: Boolean = false) {
-        if (runSync && !syncInFlight.compareAndSet(false, true)) {
-            syncQueued.set(true)
-            return
+    LaunchedEffect(activeCreds.deviceId) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
-        scope.launch {
-            syncing = true
-            statusError = null
-            try {
-                do {
-                    syncQueued.set(false)
-                    val remoteFolders = withContext(Dispatchers.IO) { client.listFolders(activeCreds) }
-                    folders = remoteFolders
-                    val currentMaps = withContext(Dispatchers.IO) { db.getFolderMappings() }
-                    mappings = currentMaps
-                    if (runSync) {
-                        val newSums = summaries.toMutableMap()
-                        for (f in remoteFolders) {
-                            val map = currentMaps[f.folderId]
-                            if (map == null) {
-                                withContext(Dispatchers.IO) {
-                                    client.reportStatus(
-                                        activeCreds,
-                                        f.folderId,
-                                        -1L,
-                                        listOf(
-                                            com.kitchensync.app.sync.StatusIssueDto(
-                                                relPath = "(folder)",
-                                                state = "unmapped",
-                                                errorMessage = "Tap 'Pick Local Folder' on ${activeCreds.deviceName} to choose where to store this folder",
-                                            )
-                                        ),
-                                    )
-                                }
-                                continue
-                            }
-                            val sum = withContext(Dispatchers.IO) {
-                                manager.syncFolder(
-                                    creds = activeCreds,
-                                    folder = f,
-                                    treeUri = Uri.parse(map.treeUri),
-                                    onPhase = { phase -> scope.launch(Dispatchers.Main) { syncPhase = phase } },
-                                    onProgress = { prog -> scope.launch(Dispatchers.Main) { activeTransfer = prog } },
-                                )
-                            }
-                            newSums[f.folderId] = sum
-                        }
-                        summaries = newSums
-                        // Re-fetch folders so lastSyncedSeq reflects the completed sync immediately.
-                        folders = withContext(Dispatchers.IO) { client.listFolders(activeCreds) }
-                    }
-                    logs = withContext(Dispatchers.IO) { db.listLogs() }
-                } while (runSync && syncQueued.get())
-            } catch (e: Exception) {
-                statusError = e.message
-            } finally {
-                if (runSync) syncInFlight.set(false)
-                activeTransfer = null
-                syncPhase = null
-                syncing = false
-            }
+        if (!uiState.serviceRunning) {
+            SyncRuntime.start(context)
         }
     }
 
@@ -219,52 +153,7 @@ fun KitchenSyncApp() {
             val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
             context.contentResolver.takePersistableUriPermission(uri, flags)
             db.setFolderMapping(fid, uri.toString())
-            mappings = db.getFolderMappings()
-            refreshAll(runSync = true)
-        }
-    }
-
-    LaunchedEffect(activeCreds.deviceId) {
-        // Always fetch initial folder state over HTTP even if WebSocket fails.
-        refreshAll(runSync = false)
-        var backoffMs = 2000L
-        while (isActive) {
-            val closed = CompletableDeferred<Unit>()
-            var ws: WebSocket? = null
-            try {
-                ws = client.connectWebSocket(
-                    creds = activeCreds,
-                    onConnected = { isUp, errDetail ->
-                        online = isUp
-                        if (isUp) {
-                            wsError = null
-                            backoffMs = 2000L
-                            refreshAll(runSync = true)
-                        } else {
-                            if (!errDetail.isNullOrBlank()) {
-                                wsError = errDetail
-                                scope.launch(Dispatchers.IO) {
-                                    db.addLog("warn", "", "", errDetail)
-                                    logs = db.listLogs()
-                                }
-                            }
-                            closed.complete(Unit)
-                        }
-                    },
-                    onFolderUpdated = { refreshAll(runSync = true) },
-                    onRevoked = {
-                        prefs.clear()
-                        creds = null
-                        closed.complete(Unit)
-                    },
-                )
-                closed.await()
-            } finally {
-                ws?.close(1000, "reconnecting")
-            }
-            if (!isActive || creds == null) break
-            delay(backoffMs)
-            backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
+            SyncRuntime.syncNow(context)
         }
     }
 
@@ -273,27 +162,39 @@ fun KitchenSyncApp() {
             TopAppBar(
                 title = {
                     Column {
-                        Text("KitchenSync v0.1.8", fontWeight = FontWeight.Bold)
+                        Text("KitchenSync v0.1.9", fontWeight = FontWeight.Bold)
                         Text(
                             text = when {
-                                online -> "Connected (Live) · ${activeCreds.deviceName}"
-                                wsError != null -> "Live push unavailable · ${activeCreds.serverUrl}"
+                                !uiState.serviceRunning -> "Stopped · Tap Start to resume"
+                                uiState.online -> "Connected (Live) · ${activeCreds.deviceName}"
+                                uiState.wsError != null -> "Live push unavailable · ${activeCreds.serverUrl}"
                                 else -> "Connecting... · ${activeCreds.serverUrl}"
                             },
                             fontSize = 12.sp,
                             color = when {
-                                online -> Color(0xFF34D399)
-                                wsError != null -> Color(0xFFFBBF24)
+                                !uiState.serviceRunning -> Color(0xFF94A3B8)
+                                uiState.online -> Color(0xFF34D399)
+                                uiState.wsError != null -> Color(0xFFFBBF24)
                                 else -> Color(0xFF94A3B8)
                             },
                         )
                     }
                 },
                 actions = {
-                    TextButton(onClick = { refreshAll(runSync = true) }, enabled = !syncing) {
-                        Text(if (syncing) "Syncing..." else "Sync Now")
+                    if (uiState.serviceRunning) {
+                        TextButton(onClick = { SyncRuntime.syncNow(context) }, enabled = !uiState.syncing) {
+                            Text(if (uiState.syncing) "Syncing..." else "Sync")
+                        }
+                        TextButton(onClick = { SyncRuntime.stop(context) }) {
+                            Text("Stop", color = Color(0xFFFBBF24))
+                        }
+                    } else {
+                        TextButton(onClick = { SyncRuntime.start(context) }) {
+                            Text("Start", color = Color(0xFF34D399))
+                        }
                     }
                     TextButton(onClick = {
+                        SyncRuntime.stop(context)
                         prefs.clear()
                         creds = null
                     }) {
@@ -312,10 +213,7 @@ fun KitchenSyncApp() {
                 )
                 NavigationBarItem(
                     selected = tab == 1,
-                    onClick = {
-                        logs = db.listLogs()
-                        tab = 1
-                    },
+                    onClick = { tab = 1 },
                     icon = { Text("📋") },
                     label = { Text("Diagnostics") },
                 )
@@ -328,7 +226,7 @@ fun KitchenSyncApp() {
                 .padding(pad)
                 .padding(16.dp),
         ) {
-            statusError?.let { err ->
+            uiState.statusError?.let { err ->
                 Card(
                     colors = CardDefaults.cardColors(containerColor = Color(0xFF450A0A)),
                     modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
@@ -337,17 +235,19 @@ fun KitchenSyncApp() {
                 }
             }
 
-            if (!online && wsError != null) {
+            if (uiState.serviceRunning && !uiState.online && uiState.wsError != null) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = Color(0xFF451A03)),
                     modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
                 ) {
-                    Text(wsError!!, color = Color(0xFFFDE68A), fontSize = 12.sp, modifier = Modifier.padding(12.dp))
+                    Text(uiState.wsError!!, color = Color(0xFFFDE68A), fontSize = 12.sp, modifier = Modifier.padding(12.dp))
                 }
             }
 
             if (tab == 0) {
-                // Overall sync status banner so you can tell at a glance whether everything is synced.
+                val folders = uiState.folders
+                val mappings = uiState.mappings
+                val summaries = uiState.summaries
                 val unmappedCount = folders.count { mappings[it.folderId] == null }
                 val outOfSyncCount = folders.count { f ->
                     mappings[f.folderId] != null && (f.lastSyncedSeq < 0 || f.lastSyncedSeq < f.currentSeq)
@@ -355,13 +255,14 @@ fun KitchenSyncApp() {
                 val issueCount = summaries.values.sumOf { it.blocked + it.conflicts + it.errors }
 
                 val (bannerBg, bannerFg, bannerText) = when {
-                    syncing -> Triple(Color(0xFF0C4A6E), Color(0xFF7DD3FC), syncPhase ?: "Syncing folders...")
-                    statusError != null -> Triple(Color(0xFF450A0A), Color(0xFFFCA5A5), "Sync error — see details above")
+                    !uiState.serviceRunning -> Triple(Color(0xFF1E293B), Color(0xFF94A3B8), "Background sync service stopped")
+                    uiState.syncing -> Triple(Color(0xFF0C4A6E), Color(0xFF7DD3FC), uiState.syncPhase ?: "Syncing folders...")
+                    uiState.statusError != null -> Triple(Color(0xFF450A0A), Color(0xFFFCA5A5), "Sync error — see details above")
                     folders.isEmpty() -> Triple(Color(0xFF1E293B), Color(0xFF94A3B8), "Connected — no folders shared yet")
                     issueCount > 0 -> Triple(Color(0xFF451A03), Color(0xFFFCD34D), "Attention needed: $issueCount file issue(s)")
                     unmappedCount > 0 -> Triple(Color(0xFF451A03), Color(0xFFFCD34D), "Setup needed: pick a local folder for $unmappedCount folder(s)")
                     outOfSyncCount > 0 -> Triple(Color(0xFF451A03), Color(0xFFFCD34D), "Out of sync: $outOfSyncCount folder(s) behind server")
-                    else -> Triple(Color(0xFF064E3B), Color(0xFF6EE7B7), "All folders up to date")
+                    else -> Triple(Color(0xFF064E3B), Color(0xFF6EE7B7), "All folders up to date (active in background)")
                 }
 
                 Card(
@@ -375,19 +276,19 @@ fun KitchenSyncApp() {
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(bannerText, color = bannerFg, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                            if (!syncing && (outOfSyncCount > 0 || issueCount > 0)) {
-                                TextButton(onClick = { refreshAll(runSync = true) }) {
+                            if (uiState.serviceRunning && !uiState.syncing && (outOfSyncCount > 0 || issueCount > 0)) {
+                                TextButton(onClick = { SyncRuntime.syncNow(context) }) {
                                     Text("Sync Now", color = bannerFg)
                                 }
                             }
                         }
-                        if (syncing && activeTransfer == null) {
+                        if (uiState.syncing && uiState.activeTransfer == null) {
                             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                         }
                     }
                 }
 
-                activeTransfer?.let { tr ->
+                uiState.activeTransfer?.let { tr ->
                     val filePct = if (tr.totalBytes > 0) (tr.bytesTransferred.toFloat() / tr.totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
                     val batchPct = if (tr.batchTotalBytes > 0) (tr.batchCompletedBytes.toFloat() / tr.batchTotalBytes.toFloat()).coerceIn(0f, 1f) else filePct
                     val dirLabel = if (tr.direction == "download") "Downloading" else "Uploading"
@@ -451,7 +352,7 @@ fun KitchenSyncApp() {
                             val isBehind = f.lastSyncedSeq < 0 || f.lastSyncedSeq < f.currentSeq
                             val (stateText, stateColor) = when {
                                 mapping == null -> "Not configured — pick a local folder" to Color(0xFFFBBF24)
-                                syncing -> "Syncing..." to Color(0xFF38BDF8)
+                                uiState.syncing -> "Syncing..." to Color(0xFF38BDF8)
                                 folderIssues > 0 -> "$folderIssues issue(s) — check Diagnostics tab" to Color(0xFFFBBF24)
                                 f.lastSyncedSeq < 0 -> "Out of sync — never synced yet" to Color(0xFFFBBF24)
                                 isBehind -> "Out of sync — behind server (seq ${f.lastSyncedSeq}/${f.currentSeq})" to Color(0xFFFBBF24)
@@ -510,17 +411,7 @@ fun KitchenSyncApp() {
                                             Text(if (mapping == null) "Pick Local Folder" else "Change Folder")
                                         }
                                         if (mapping != null && f.mode == "receive_only" && (sum?.blocked ?: 0) > 0) {
-                                            Button(onClick = {
-                                                scope.launch {
-                                                    syncing = true
-                                                    val reverted = withContext(Dispatchers.IO) {
-                                                        manager.syncFolder(activeCreds, f, Uri.parse(mapping.treeUri), revertReceiveOnly = true)
-                                                    }
-                                                    summaries = summaries + (f.folderId to reverted)
-                                                    logs = withContext(Dispatchers.IO) { db.listLogs() }
-                                                    syncing = false
-                                                }
-                                            }) {
+                                            Button(onClick = { SyncRuntime.revertFolder(context, f.folderId) }) {
                                                 Text("Revert Local Changes")
                                             }
                                         }
@@ -532,7 +423,7 @@ fun KitchenSyncApp() {
                 }
             } else {
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(logs, key = { it.id }) { entry ->
+                    items(uiState.logs, key = { it.id }) { entry ->
                         Card(modifier = Modifier.fillMaxWidth()) {
                             Column(modifier = Modifier.padding(12.dp)) {
                                 Text(
