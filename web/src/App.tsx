@@ -519,18 +519,17 @@ export default function App() {
                   </div>
                 ) : (
                   devices.map((d) => {
-                    const recentlyActiveHttp =
+                    const transferringWithoutWS =
                       !d.online &&
                       d.status === 'active' &&
-                      Boolean(d.last_seen_at) &&
-                      Date.now() - new Date(d.last_seen_at!).getTime() < 5 * 60 * 1000
+                      activeTransfers.some((t) => t.device_id === d.id)
                     return (
                     <div
                       key={d.id}
                       className={`rounded-2xl border p-4 ${
                         d.status === 'revoked'
                           ? 'border-rose-900/50 bg-rose-950/10 opacity-70'
-                          : recentlyActiveHttp
+                          : transferringWithoutWS
                             ? 'border-amber-500/40 bg-amber-500/5'
                             : 'border-slate-800 bg-slate-900/70'
                       }`}
@@ -543,7 +542,7 @@ export default function App() {
                                 ? 'bg-rose-500'
                                 : d.online
                                   ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]'
-                                  : recentlyActiveHttp
+                                  : transferringWithoutWS
                                     ? 'bg-amber-400'
                                     : 'bg-slate-600'
                             }`}
@@ -555,8 +554,8 @@ export default function App() {
                                 ? 'Revoked'
                                 : d.online
                                   ? `Connected (WebSocket) · ${d.last_addr || 'unknown'}`
-                                  : recentlyActiveHttp
-                                    ? `HTTP active (${d.last_addr || 'unknown'}) · WebSocket not connected`
+                                  : transferringWithoutWS
+                                    ? `Syncing over HTTP (${d.last_addr || 'unknown'}) · WebSocket not connected`
                                     : d.last_seen_at
                                       ? `Last seen ${new Date(d.last_seen_at).toLocaleString()}`
                                       : 'Never connected'}
@@ -603,9 +602,9 @@ export default function App() {
                         </div>
                       </div>
 
-                      {recentlyActiveHttp && (
+                      {transferringWithoutWS && (
                         <p className="mt-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
-                          Device is syncing over HTTP, but its WebSocket is not connected. If behind a reverse proxy (Nginx), verify <code className="font-mono">Upgrade</code> and <code className="font-mono">Connection &quot;upgrade&quot;</code> headers are forwarded for <code className="font-mono">/api/v1/sync/events</code>.
+                          Device is syncing over HTTP without an active WebSocket (normal for background WorkManager sync; if the app is open, check reverse proxy <code className="font-mono">Upgrade</code> / <code className="font-mono">Connection</code> headers).
                         </p>
                       )}
 
