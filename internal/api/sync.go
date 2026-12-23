@@ -244,6 +244,7 @@ func (s *SyncHandler) handleDownloadFile(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
+	w.Header().Set("X-Accel-Buffering", "no") // Stream directly through Nginx so server progress/speed matches client pace
 	w.Header().Set("X-File-SHA256", entry.SHA256)
 	w.Header().Set("X-File-Mtime-Ns", strconv.FormatInt(entry.MtimeNs, 10))
 	w.Header().Set("X-File-Size", strconv.FormatInt(info.Size(), 10))

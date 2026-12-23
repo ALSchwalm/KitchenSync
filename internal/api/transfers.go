@@ -144,14 +144,20 @@ func (t *TransferTracker) Snapshot() []ActiveTransfer {
 }
 
 func (t *TransferTracker) snapshotLocked() []ActiveTransfer {
-	cutoff := time.Now().Add(-30 * time.Second)
+	now := time.Now()
+	cutoff := now.Add(-30 * time.Second)
 	out := make([]ActiveTransfer, 0, len(t.transfers))
 	for id, tr := range t.transfers {
 		if tr.lastActivityAt.Before(cutoff) {
 			delete(t.transfers, id)
 			continue
 		}
-		out = append(out, *tr)
+		copyTr := *tr
+		// If no bytes moved for >2s, reflect 0 B/s instead of a stale burst rate.
+		if now.Sub(tr.lastActivityAt) > 2*time.Second {
+			copyTr.BytesPerSec = 0
+		}
+		out = append(out, copyTr)
 	}
 	return out
 }
