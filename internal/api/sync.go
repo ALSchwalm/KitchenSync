@@ -251,6 +251,14 @@ func (s *SyncHandler) handleDownloadFile(w http.ResponseWriter, r *http.Request,
 
 	if s.Transfers != nil {
 		tid := s.Transfers.Start(dev.ID, dev.Name, folderID, relPath, "download", info.Size(), parseBatchHeaders(r))
+		if rangeHdr := r.Header.Get("Range"); strings.HasPrefix(rangeHdr, "bytes=") {
+			spec := strings.TrimPrefix(rangeHdr, "bytes=")
+			if startStr, _, ok := strings.Cut(spec, "-"); ok {
+				if startOffset, err := strconv.ParseInt(startStr, 10, 64); err == nil && startOffset > 0 && startOffset < info.Size() {
+					s.Transfers.SetInitialOffset(tid, startOffset)
+				}
+			}
+		}
 		defer s.Transfers.Finish(tid)
 		cw := &countingResponseWriter{ResponseWriter: w, tracker: s.Transfers, id: tid}
 		http.ServeContent(cw, r, filepath.Base(fullPath), info.ModTime(), f)

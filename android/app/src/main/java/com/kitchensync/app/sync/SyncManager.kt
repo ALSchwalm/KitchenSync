@@ -5,6 +5,8 @@ import android.net.Uri
 import com.kitchensync.app.data.LocalDb
 import com.kitchensync.app.data.PairedCredentials
 import com.kitchensync.app.storage.SafStorageAdapter
+import java.io.File
+import java.io.FileInputStream
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -37,6 +39,16 @@ class SyncManager(
     private val client: SyncClient,
 ) {
     private val saf = SafStorageAdapter(context.contentResolver)
+    private val downloadCacheDir = File(context.cacheDir, "downloads")
+
+    private fun pruneOldPartFiles() {
+        val cutoff = System.currentTimeMillis() - 7L * 24L * 60L * 60L * 1000L
+        downloadCacheDir.listFiles()?.forEach { f ->
+            if (f.name.endsWith(".part") && f.lastModified() < cutoff) {
+                f.delete()
+            }
+        }
+    }
 
     fun syncFolder(
         creds: PairedCredentials,
@@ -47,6 +59,7 @@ class SyncManager(
         onProgress: ((TransferProgress?) -> Unit)? = null,
     ): FolderSyncSummary = globalLock.withLock {
         if (folder.paused) return FolderSyncSummary()
+        pruneOldPartFiles()
 
         // Clear any stale pre-sync status (such as "unmapped") as soon as syncing begins.
         client.reportStatus(creds, folder.folderId, -1L, emptyList())
@@ -121,25 +134,47 @@ class SyncManager(
                         val startedMs = System.currentTimeMillis()
                         val total = act.remote!!.size
                         val batch = BatchMeta(batchCompletedBytes, batchTotalBytes, batchFileIndex, batchTotalFiles)
-                        val written = client.downloadFile(creds, folder.folderId, act.relPath, batch) { stream ->
-                            saf.writeFile(treeUri, act.relPath, stream, act.remote.sha256) { bytes ->
-                                val elapsedSec = ((System.currentTimeMillis() - startedMs).coerceAtLeast(1L)) / 1000.0
-                                onProgress?.invoke(
-                                    TransferProgress(
-                                        folderId = folder.folderId,
-                                        relPath = act.relPath,
-                                        direction = "download",
-                                        bytesTransferred = bytes,
-                                        totalBytes = total,
-                                        batchCompletedBytes = batchCompletedBytes + bytes,
-                                        batchTotalBytes = batchTotalBytes,
-                                        batchFileIndex = batchFileIndex,
-                                        batchTotalFiles = batchTotalFiles,
-                                        bytesPerSec = (bytes / elapsedSec).toLong(),
-                                    )
+                        val safeKey = act.remote.sha256.ifBlank { act.relPath.hashCode().toString() }
+                        val partFile = File(downloadCacheDir, "$safeKey.part")
+
+                        client.downloadToPartFile(
+                            creds = creds,
+                            folderId = folder.folderId,
+                            relPath = act.relPath,
+                            expectedSize = total,
+                            partFile = partFile,
+                            batch = batch,
+                        ) { totalSoFar, sessionBytes ->
+                            val elapsedSec = ((System.currentTimeMillis() - startedMs).coerceAtLeast(1L)) / 1000.0
+                            onProgress?.invoke(
+                                TransferProgress(
+                                    folderId = folder.folderId,
+                                    relPath = act.relPath,
+                                    direction = "download",
+                                    bytesTransferred = totalSoFar,
+                                    totalBytes = total,
+                                    batchCompletedBytes = batchCompletedBytes + totalSoFar,
+                                    batchTotalBytes = batchTotalBytes,
+                                    batchFileIndex = batchFileIndex,
+                                    batchTotalFiles = batchTotalFiles,
+                                    bytesPerSec = (sessionBytes / elapsedSec).toLong(),
                                 )
-                            }
+                            )
                         }
+
+                        // Verify SHA-256 while committing the completed .part file into SAF.
+                        val written = try {
+                            FileInputStream(partFile).use { fis ->
+                                saf.writeFile(treeUri, act.relPath, fis, act.remote.sha256)
+                            }
+                        } catch (e: Exception) {
+                            // If SHA-256 verification failed, discard the corrupt .part file so next sync retries cleanly.
+                            if (e.message?.contains("SHA-256 mismatch", ignoreCase = true) == true) {
+                                partFile.delete()
+                            }
+                            throw e
+                        }
+                        partFile.delete()
                         batchCompletedBytes += total
                         db.upsertBaseFile(folder.folderId, written)
                         db.addLog("info", folder.folderId, act.relPath, "Downloaded (${written.size} bytes)")

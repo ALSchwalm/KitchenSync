@@ -14,6 +14,8 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.BufferedSink
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.URLEncoder
@@ -135,6 +137,69 @@ class SyncClient {
         }
     }
 
+    /**
+     * Resumable download into a local .part file using HTTP Range requests.
+     * Reports cumulative bytes downloaded (including resumed offset) via onProgress(totalBytesSoFar, bytesThisSession).
+     */
+    fun downloadToPartFile(
+        creds: PairedCredentials,
+        folderId: String,
+        relPath: String,
+        expectedSize: Long,
+        partFile: File,
+        batch: BatchMeta = BatchMeta(),
+        onProgress: ((Long, Long) -> Unit)? = null,
+    ) {
+        partFile.parentFile?.mkdirs()
+        var existing = if (partFile.exists()) partFile.length() else 0L
+        if (existing > expectedSize) {
+            partFile.delete()
+            existing = 0L
+        }
+        if (existing == expectedSize && expectedSize > 0L) {
+            onProgress?.invoke(existing, 0L)
+            return
+        }
+
+        val encoded = URLEncoder.encode(relPath, "UTF-8")
+        val reqBuilder = authedBuilder(creds, "/api/v1/sync/folders/$folderId/files?path=$encoded")
+            .applyBatchHeaders(batch.copy(completedBytes = batch.completedBytes + existing))
+            .get()
+        if (existing > 0L) {
+            reqBuilder.header("Range", "bytes=$existing-")
+        }
+
+        http.newCall(reqBuilder.build()).execute().use { resp ->
+            val append = resp.code == 206 && existing > 0L
+            if (!resp.isSuccessful && resp.code != 206) {
+                throw IOException("Download $relPath failed (${resp.code}): ${resp.body?.string().orEmpty()}")
+            }
+            val startOffset = if (append) existing else 0L
+            val stream = resp.body?.byteStream() ?: throw IOException("Empty download body")
+            var totalSoFar = startOffset
+            var sessionBytes = 0L
+            var lastReport = 0L
+
+            FileOutputStream(partFile, append).use { out ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = stream.read(buf)
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                    totalSoFar += n
+                    sessionBytes += n
+                    val now = System.currentTimeMillis()
+                    if (onProgress != null && now - lastReport >= 200L) {
+                        lastReport = now
+                        onProgress(totalSoFar, sessionBytes)
+                    }
+                }
+                out.flush()
+                onProgress?.invoke(totalSoFar, sessionBytes)
+            }
+        }
+    }
+
     fun <T> downloadFile(
         creds: PairedCredentials,
         folderId: String,
@@ -222,15 +287,32 @@ class SyncClient {
         val initReq = authedBuilder(creds, "/api/v1/sync/folders/$folderId/uploads")
             .post(initPayload.toRequestBody(jsonMedia))
             .build()
-        val uploadId = http.newCall(initReq).execute().use { resp ->
+        val initResp = http.newCall(initReq).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) throw IOException("Init upload failed (${resp.code}): $body")
-            json.decodeFromString<InitUploadResponse>(body).uploadId
+            json.decodeFromString<InitUploadResponse>(body)
         }
+        val uploadId = initResp.uploadId
+        var offset = initResp.offset.coerceIn(0L, state.size)
 
         openStream().use { input ->
+            // Skip already-uploaded bytes when resuming an existing upload session.
+            if (offset > 0L) {
+                var remainingToSkip = offset
+                val skipBuf = ByteArray(64 * 1024)
+                while (remainingToSkip > 0L) {
+                    val skipped = input.skip(remainingToSkip)
+                    if (skipped > 0L) {
+                        remainingToSkip -= skipped
+                    } else {
+                        val r = input.read(skipBuf, 0, minOf(skipBuf.size.toLong(), remainingToSkip).toInt())
+                        if (r < 0) break
+                        remainingToSkip -= r
+                    }
+                }
+                onBytesSent?.invoke(offset)
+            }
             val buf = ByteArray(CHUNK_SIZE.toInt())
-            var offset = 0L
             while (true) {
                 var filled = 0
                 while (filled < buf.size) {

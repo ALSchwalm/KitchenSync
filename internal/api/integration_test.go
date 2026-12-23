@@ -3,6 +3,7 @@ package api_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -197,5 +198,87 @@ func TestEndToEndSyncModesAndSecurity(t *testing.T) {
 	hub.DisconnectDevice(phone.Config.DeviceID, "revoked")
 	if _, err := phone.ListFolders(ctx); err == nil {
 		t.Fatal("expected revoked device to be rejected with 401")
+	}
+}
+
+func TestResumableDownloadAndUpload(t *testing.T) {
+	ctx := context.Background()
+	store, mgr, _, ts := setupTestServer(t)
+
+	serverDir := t.TempDir()
+	folder, err := store.CreateFolder(ctx, "Media", serverDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := bytes.Repeat([]byte("0123456789ABCDEF"), 1024) // 16 KiB
+	if err := os.WriteFile(filepath.Join(serverDir, "movie.bin"), payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.ScanFolder(ctx, folder.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	dev := pairTestClient(t, store, ts.URL, "Fold")
+	if err := store.SetDeviceFolder(ctx, dev.Config.DeviceID, folder.ID, db.ModeSendReceive, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Verify Range download resume returns 206 with exact tail bytes.
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/sync/folders/"+folder.ID+"/files?path=movie.bin", nil)
+	req.Header.Set("Authorization", "Bearer "+dev.Config.DeviceToken)
+	req.Header.Set("Range", "bytes=8192-")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("expected 206 Partial Content, got %d", resp.StatusCode)
+	}
+	var tail bytes.Buffer
+	_, _ = tail.ReadFrom(resp.Body)
+	if !bytes.Equal(tail.Bytes(), payload[8192:]) {
+		t.Fatalf("resumed download tail mismatch: got %d bytes", tail.Len())
+	}
+
+	// 2. Verify chunked upload resume returns the same upload_id and offset.
+	initBody := []byte(`{"rel_path":"up.bin","size":10,"mtime_ns":0,"expected_sha256":"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08","expected_base_sha256":"NONE"}`)
+	initReq1, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/sync/folders/"+folder.ID+"/uploads", bytes.NewReader(initBody))
+	initReq1.Header.Set("Authorization", "Bearer "+dev.Config.DeviceToken)
+	initResp1, err := http.DefaultClient.Do(initReq1)
+	if err != nil || initResp1.StatusCode != http.StatusOK {
+		t.Fatalf("init upload 1 failed: err=%v resp=%v", err, initResp1)
+	}
+	var sess1 struct {
+		UploadID string `json:"upload_id"`
+		Offset   int64  `json:"offset"`
+	}
+	_ = json.NewDecoder(initResp1.Body).Decode(&sess1)
+	initResp1.Body.Close()
+
+	patchReq, _ := http.NewRequestWithContext(ctx, http.MethodPatch, ts.URL+"/api/v1/sync/folders/"+folder.ID+"/uploads/"+sess1.UploadID, bytes.NewReader([]byte("te")))
+	patchReq.Header.Set("Authorization", "Bearer "+dev.Config.DeviceToken)
+	patchReq.Header.Set("X-Upload-Offset", "0")
+	patchResp, err := http.DefaultClient.Do(patchReq)
+	if err != nil || patchResp.StatusCode != http.StatusOK {
+		t.Fatalf("patch failed: err=%v resp=%v", err, patchResp)
+	}
+	patchResp.Body.Close()
+
+	// Re-initiate for the same file + sha256 -> must resume at offset 2!
+	initReq2, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/sync/folders/"+folder.ID+"/uploads", bytes.NewReader(initBody))
+	initReq2.Header.Set("Authorization", "Bearer "+dev.Config.DeviceToken)
+	initResp2, err := http.DefaultClient.Do(initReq2)
+	if err != nil || initResp2.StatusCode != http.StatusOK {
+		t.Fatalf("init upload 2 failed: err=%v resp=%v", err, initResp2)
+	}
+	var sess2 struct {
+		UploadID string `json:"upload_id"`
+		Offset   int64  `json:"offset"`
+	}
+	_ = json.NewDecoder(initResp2.Body).Decode(&sess2)
+	initResp2.Body.Close()
+	if sess2.UploadID != sess1.UploadID || sess2.Offset != 2 {
+		t.Fatalf("expected resumed session %s at offset 2, got %+v", sess1.UploadID, sess2)
 	}
 }

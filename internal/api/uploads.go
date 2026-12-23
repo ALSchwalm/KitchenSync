@@ -47,12 +47,27 @@ func (u *uploadManager) Create(deviceID, folderID, relPath string, expectedSize,
 	u.mu.Lock()
 	defer u.mu.Unlock()
 
-	// Clean up stale sessions older than 6 hours.
-	cutoff := time.Now().Add(-6 * time.Hour)
+	// Clean up stale sessions older than 24 hours.
+	cutoff := time.Now().Add(-24 * time.Hour)
 	for id, s := range u.sessions {
 		if s.UpdatedAt.Before(cutoff) {
 			_ = os.Remove(s.TempPath)
 			delete(u.sessions, id)
+		}
+	}
+
+	// Resume an existing in-progress upload session for the same file + SHA-256 if present.
+	if expectedSHA != "" {
+		for _, s := range u.sessions {
+			if s.DeviceID == deviceID && s.FolderID == folderID && s.RelPath == relPath &&
+				strings.EqualFold(s.ExpectedSHA256, expectedSHA) && s.ExpectedSize == expectedSize {
+				if info, err := os.Stat(s.TempPath); err == nil && info.Size() == s.Offset {
+					s.ExpectedBaseSHA256 = expectedBaseSHA
+					s.MtimeNs = mtimeNs
+					s.UpdatedAt = time.Now()
+					return s, nil
+				}
+			}
 		}
 	}
 

@@ -87,6 +87,18 @@ func (t *TransferTracker) Start(deviceID, deviceName, folderID, relPath, directi
 	return id
 }
 
+func (t *TransferTracker) SetInitialOffset(id string, offset int64) {
+	if offset <= 0 {
+		return
+	}
+	t.mu.Lock()
+	if tr, ok := t.transfers[id]; ok {
+		tr.BytesTransferred = offset
+		tr.lastSampleBytes = offset
+	}
+	t.mu.Unlock()
+}
+
 func (t *TransferTracker) AddBytes(id string, delta int64) {
 	if delta <= 0 {
 		return
