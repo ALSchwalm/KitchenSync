@@ -27,6 +27,17 @@ data class SafFileRef(
  */
 class SafStorageAdapter(private val resolver: ContentResolver) {
 
+    companion object {
+        // Matches AOSP FileUtils.isValidFatFilenameChar(): control chars (0x00-0x1F, 0x7F) + FAT/FUSE reserved chars.
+        private val ILLEGAL_ANDROID_CHARS = Regex("[\\u0000-\\u001F\\u007F:?*\"<>|\\\\]")
+
+        fun sanitizeSegment(segment: String): String =
+            segment.replace(ILLEGAL_ANDROID_CHARS, "_").trimEnd('.', ' ').ifEmpty { "_" }
+
+        fun sanitizeRelPath(relPath: String): String =
+            relPath.split('/').filter { it.isNotEmpty() }.joinToString("/") { sanitizeSegment(it) }
+    }
+
     fun scanTree(
         treeUri: Uri,
         matcher: IgnoreMatcher,
@@ -38,8 +49,18 @@ class SafStorageAdapter(private val resolver: ContentResolver) {
         val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
         val states = mutableMapOf<String, FileState>()
         val refs = mutableMapOf<String, SafFileRef>()
+
+        // Map sanitized Android SAF paths back to canonical server relPaths (e.g. ':' -> '_').
+        val sanitizedToCanonical = mutableMapOf<String, String>()
+        for (k in baseFiles.keys) {
+            sanitizedToCanonical[sanitizeRelPath(k).lowercase()] = k
+        }
+        for (k in remoteFiles.keys) {
+            sanitizedToCanonical[sanitizeRelPath(k).lowercase()] = k
+        }
+
         var lastEmit = 0L
-        walkDir(treeUri, rootDocId, "", matcher, baseFiles, remoteFiles, mode, states, refs) { msg, force ->
+        walkDir(treeUri, rootDocId, "", matcher, baseFiles, remoteFiles, sanitizedToCanonical, mode, states, refs) { msg, force ->
             val now = System.currentTimeMillis()
             if (onScanStatus != null && (force || now - lastEmit >= 150L)) {
                 lastEmit = now
@@ -56,6 +77,7 @@ class SafStorageAdapter(private val resolver: ContentResolver) {
         matcher: IgnoreMatcher,
         baseFiles: Map<String, FileState>,
         remoteFiles: Map<String, FileState>,
+        sanitizedToCanonical: Map<String, String>,
         mode: FolderMode,
         states: MutableMap<String, FileState>,
         refs: MutableMap<String, SafFileRef>,
@@ -77,14 +99,15 @@ class SafStorageAdapter(private val resolver: ContentResolver) {
                 val mime = cursor.getString(2) ?: ""
                 val size = cursor.getLong(3)
                 val mtime = cursor.getLong(4)
-                val relPath = if (prefix.isEmpty()) name else "$prefix/$name"
+                val rawRelPath = if (prefix.isEmpty()) name else "$prefix/$name"
 
-                if (matcher.matches(relPath)) continue
+                if (matcher.matches(rawRelPath)) continue
 
                 if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-                    emit("Scanning directory $relPath (${states.size} files)...", false)
-                    walkDir(treeUri, docId, relPath, matcher, baseFiles, remoteFiles, mode, states, refs, emit)
+                    emit("Scanning directory $rawRelPath (${states.size} files)...", false)
+                    walkDir(treeUri, docId, rawRelPath, matcher, baseFiles, remoteFiles, sanitizedToCanonical, mode, states, refs, emit)
                 } else {
+                    val relPath = sanitizedToCanonical[sanitizeRelPath(rawRelPath).lowercase()] ?: rawRelPath
                     val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
                     refs[relPath] = SafFileRef(relPath, docId, docUri, size, mtime)
 
@@ -150,7 +173,7 @@ class SafStorageAdapter(private val resolver: ContentResolver) {
         expectedSha256: String,
         onBytesWritten: ((Long) -> Unit)? = null,
     ): FileState {
-        val segments = relPath.split('/').filter { it.isNotEmpty() }
+        val segments = relPath.split('/').filter { it.isNotEmpty() }.map { sanitizeSegment(it) }
         require(segments.isNotEmpty()) { "Empty relPath" }
         var parentDocId = DocumentsContract.getTreeDocumentId(treeUri)
 
@@ -159,36 +182,86 @@ class SafStorageAdapter(private val resolver: ContentResolver) {
         }
         val fileName = segments.last()
 
-        // Find existing file or create a new document.
+        // Use a custom unregistered MIME type so Android's ExternalStorageProvider NEVER appends ".bin"
+        // to files with custom extensions (like .nsz, .xci, .zst, or extensionless files).
+        val createMime = "application/x-unknown"
+
+        // Find existing file or create a new document (using sanitized FAT-safe name).
         val existing = findChild(treeUri, parentDocId, fileName)
-        val targetUri = if (existing != null) {
+        var createdNew = false
+        var targetUri = if (existing != null && existing.second != DocumentsContract.Document.MIME_TYPE_DIR) {
             DocumentsContract.buildDocumentUriUsingTree(treeUri, existing.first)
         } else {
             val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
-            DocumentsContract.createDocument(resolver, parentUri, "application/octet-stream", fileName)
-                ?: throw IOException("Failed to create document $relPath")
+            createdNew = true
+            DocumentsContract.createDocument(resolver, parentUri, createMime, fileName)
+                ?: throw IOException("Failed to create SAF document $relPath (sanitized: $fileName)")
         }
+
+        // Guard against SAF silently creating "(1)" duplicates or appending ".bin".
+        if (createdNew) {
+            val actualName = queryDisplayName(targetUri)
+            if (actualName != null && !actualName.equals(fileName, ignoreCase = true)) {
+                try {
+                    DocumentsContract.deleteDocument(resolver, targetUri)
+                } catch (_: Exception) {
+                }
+                throw IOException("SAF renamed \"$fileName\" to \"$actualName\"; aborted to prevent duplicate files")
+            }
+        }
+
+        val outStream = try {
+            resolver.openOutputStream(targetUri, "wt") ?: resolver.openOutputStream(targetUri, "w")
+        } catch (_: Exception) {
+            null
+        } ?: run {
+            // If opening an existing document failed, try recreating it cleanly.
+            if (existing != null) {
+                try {
+                    DocumentsContract.deleteDocument(resolver, targetUri)
+                } catch (_: Exception) {
+                }
+                val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+                createdNew = true
+                targetUri = DocumentsContract.createDocument(resolver, parentUri, createMime, fileName)
+                    ?: throw IOException("Failed to recreate SAF document $relPath")
+                resolver.openOutputStream(targetUri, "w")
+            } else {
+                null
+            }
+        } ?: throw IOException("Cannot open SAF output stream for $relPath (sanitized: $fileName)")
 
         val md = MessageDigest.getInstance("SHA-256")
         var written = 0L
         var lastReportMs = 0L
-        resolver.openOutputStream(targetUri, "wt")?.use { out ->
-            val buf = ByteArray(64 * 1024)
-            while (true) {
-                val n = input.read(buf)
-                if (n < 0) break
-                md.update(buf, 0, n)
-                out.write(buf, 0, n)
-                written += n
-                val now = System.currentTimeMillis()
-                if (onBytesWritten != null && now - lastReportMs >= 200L) {
-                    lastReportMs = now
-                    onBytesWritten(written)
+        try {
+            outStream.use { out ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    md.update(buf, 0, n)
+                    out.write(buf, 0, n)
+                    written += n
+                    val now = System.currentTimeMillis()
+                    if (onBytesWritten != null && now - lastReportMs >= 200L) {
+                        lastReportMs = now
+                        onBytesWritten(written)
+                    }
+                }
+                out.flush()
+                onBytesWritten?.invoke(written)
+            }
+        } catch (e: Throwable) {
+            // Never leave a half-written newly created SAF file behind if copying fails mid-way.
+            if (createdNew) {
+                try {
+                    DocumentsContract.deleteDocument(resolver, targetUri)
+                } catch (_: Exception) {
                 }
             }
-            out.flush()
-            onBytesWritten?.invoke(written)
-        } ?: throw IOException("Cannot open SAF output stream for $relPath")
+            throw e
+        }
 
         val gotSha = md.digest().joinToString("") { "%02x".format(it) }
         if (expectedSha256.isNotEmpty() && !gotSha.equals(expectedSha256, ignoreCase = true)) {
@@ -223,7 +296,8 @@ class SafStorageAdapter(private val resolver: ContentResolver) {
         )
         resolver.query(childrenUri, proj, null, null, null)?.use { c ->
             while (c.moveToNext()) {
-                if (c.getString(1) == displayName) {
+                val name = c.getString(1) ?: continue
+                if (name.equals(displayName, ignoreCase = true)) {
                     return c.getString(0) to (c.getString(2) ?: "")
                 }
             }
@@ -244,6 +318,14 @@ class SafStorageAdapter(private val resolver: ContentResolver) {
             dirName,
         ) ?: throw IOException("Failed to create directory $dirName")
         return DocumentsContract.getDocumentId(created)
+    }
+
+    private fun queryDisplayName(docUri: Uri): String? {
+        val proj = arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+        resolver.query(docUri, proj, null, null, null)?.use { c ->
+            if (c.moveToFirst()) return c.getString(0)
+        }
+        return null
     }
 
     private fun queryLastModified(docUri: Uri): Long {

@@ -245,7 +245,7 @@ class SyncForegroundService : Service() {
                     if (runSync) {
                         val newSums = SyncRuntime.state.value.summaries.toMutableMap()
                         for (f in remoteFolders) {
-                            val map = currentMaps[f.folderId]
+                            val map = currentMaps[f.folderId]?.takeIf { it.treeUri.startsWith("content://") }
                             if (map == null) {
                                 client.reportStatus(
                                     creds,

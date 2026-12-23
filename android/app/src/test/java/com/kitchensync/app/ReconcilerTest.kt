@@ -1,5 +1,6 @@
 package com.kitchensync.app
 
+import com.kitchensync.app.storage.SafStorageAdapter
 import com.kitchensync.app.sync.ActionType
 import com.kitchensync.app.sync.FileState
 import com.kitchensync.app.sync.FolderMode
@@ -53,5 +54,17 @@ class ReconcilerTest {
             .associateBy { it.relPath }
         assertEquals(ActionType.LOCAL_ONLY_FILE, roActs["phone_only.jpg"]?.type)
         assertEquals(ActionType.DOWNLOAD, roActs["server_only.jpg"]?.type)
+    }
+
+    @Test
+    fun sanitizeAndroidFatCharacters() {
+        assertEquals(
+            "switch/Zelda_ Tears_ of_the_Kingdom_.nsz",
+            SafStorageAdapter.sanitizeRelPath("switch/Zelda: Tears? of*the\"Kingdom|.nsz"),
+        )
+        assertEquals(
+            "dir/file_name",
+            SafStorageAdapter.sanitizeRelPath("dir/file\tname. "),
+        )
     }
 }

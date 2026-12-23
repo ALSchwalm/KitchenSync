@@ -23,12 +23,19 @@ data class TransferProgress(
     val bytesPerSec: Long,
 )
 
+data class BlockedFileInfo(
+    val relPath: String,
+    val reason: String,
+    val willDeleteLocally: Boolean,
+)
+
 data class FolderSyncSummary(
     val downloaded: Int = 0,
     val uploaded: Int = 0,
     val deleted: Int = 0,
     val conflicts: Int = 0,
     val blocked: Int = 0,
+    val blockedFiles: List<BlockedFileInfo> = emptyList(),
     val localOnly: Int = 0,
     val errors: Int = 0,
 )
@@ -91,6 +98,7 @@ class SyncManager(
         var del = 0
         var conflicts = 0
         var blocked = 0
+        val blockedFiles = mutableListOf<BlockedFileInfo>()
         var localOnly = 0
         var errors = 0
         val issues = mutableListOf<StatusIssueDto>()
@@ -112,6 +120,12 @@ class SyncManager(
                     batchTotalFiles++
                     batchTotalBytes += (a.remote?.size ?: 0L) + (a.local?.size ?: 0L)
                 }
+                ActionType.LOCAL_CHANGE_BLOCKED -> {
+                    if (revertReceiveOnly && a.remote != null && a.remote.exists()) {
+                        batchTotalFiles++
+                        batchTotalBytes += a.remote.size
+                    }
+                }
                 else -> Unit
             }
         }
@@ -131,51 +145,16 @@ class SyncManager(
 
                     ActionType.DOWNLOAD -> {
                         batchFileIndex++
-                        val startedMs = System.currentTimeMillis()
-                        val total = act.remote!!.size
-                        val batch = BatchMeta(batchCompletedBytes, batchTotalBytes, batchFileIndex, batchTotalFiles)
-                        val safeKey = act.remote.sha256.ifBlank { act.relPath.hashCode().toString() }
-                        val partFile = File(downloadCacheDir, "$safeKey.part")
-
-                        client.downloadToPartFile(
+                        val written = downloadResumableToSaf(
                             creds = creds,
-                            folderId = folder.folderId,
+                            folder = folder,
+                            treeUri = treeUri,
                             relPath = act.relPath,
-                            expectedSize = total,
-                            partFile = partFile,
-                            batch = batch,
-                        ) { totalSoFar, sessionBytes ->
-                            val elapsedSec = ((System.currentTimeMillis() - startedMs).coerceAtLeast(1L)) / 1000.0
-                            onProgress?.invoke(
-                                TransferProgress(
-                                    folderId = folder.folderId,
-                                    relPath = act.relPath,
-                                    direction = "download",
-                                    bytesTransferred = totalSoFar,
-                                    totalBytes = total,
-                                    batchCompletedBytes = batchCompletedBytes + totalSoFar,
-                                    batchTotalBytes = batchTotalBytes,
-                                    batchFileIndex = batchFileIndex,
-                                    batchTotalFiles = batchTotalFiles,
-                                    bytesPerSec = (sessionBytes / elapsedSec).toLong(),
-                                )
-                            )
-                        }
-
-                        // Verify SHA-256 while committing the completed .part file into SAF.
-                        val written = try {
-                            FileInputStream(partFile).use { fis ->
-                                saf.writeFile(treeUri, act.relPath, fis, act.remote.sha256)
-                            }
-                        } catch (e: Exception) {
-                            // If SHA-256 verification failed, discard the corrupt .part file so next sync retries cleanly.
-                            if (e.message?.contains("SHA-256 mismatch", ignoreCase = true) == true) {
-                                partFile.delete()
-                            }
-                            throw e
-                        }
-                        partFile.delete()
-                        batchCompletedBytes += total
+                            remote = act.remote!!,
+                            batch = BatchMeta(batchCompletedBytes, batchTotalBytes, batchFileIndex, batchTotalFiles),
+                            onProgress = onProgress,
+                        )
+                        batchCompletedBytes += act.remote.size
                         db.upsertBaseFile(folder.folderId, written)
                         db.addLog("info", folder.folderId, act.relPath, "Downloaded (${written.size} bytes)")
                         down++
@@ -237,15 +216,22 @@ class SyncManager(
                     }
 
                     ActionType.CONFLICT -> {
+                        batchFileIndex++
                         val conflictPath = act.conflictName!!
                         val localRef = safRefs[act.relPath] ?: error("Missing SAF ref for conflict ${act.relPath}")
-                        // Copy local version to conflict file, upload it, then download remote version into original path.
+                        // Copy local version to conflict file, download remote version via .part staging, then upload conflict file.
                         val confState = saf.openInputStream(localRef.uri).use { stream ->
                             saf.writeFile(treeUri, conflictPath, stream, act.local!!.sha256)
                         }
-                        val writtenRemote = client.downloadFile(creds, folder.folderId, act.relPath) { stream ->
-                            saf.writeFile(treeUri, act.relPath, stream, act.remote!!.sha256)
-                        }
+                        val writtenRemote = downloadResumableToSaf(
+                            creds = creds,
+                            folder = folder,
+                            treeUri = treeUri,
+                            relPath = act.relPath,
+                            remote = act.remote!!,
+                            batch = BatchMeta(batchCompletedBytes, batchTotalBytes, batchFileIndex, batchTotalFiles),
+                            onProgress = onProgress,
+                        )
                         db.upsertBaseFile(folder.folderId, writtenRemote)
                         // Upload conflict copy so server also sees it.
                         val (_, freshRefs) = saf.scanTree(treeUri, matcher, mapOf(conflictPath to confState))
@@ -264,9 +250,17 @@ class SyncManager(
                     ActionType.LOCAL_CHANGE_BLOCKED -> {
                         if (revertReceiveOnly) {
                             if (act.remote != null && act.remote.exists()) {
-                                val written = client.downloadFile(creds, folder.folderId, act.relPath) { stream ->
-                                    saf.writeFile(treeUri, act.relPath, stream, act.remote.sha256)
-                                }
+                                batchFileIndex++
+                                val written = downloadResumableToSaf(
+                                    creds = creds,
+                                    folder = folder,
+                                    treeUri = treeUri,
+                                    relPath = act.relPath,
+                                    remote = act.remote,
+                                    batch = BatchMeta(batchCompletedBytes, batchTotalBytes, batchFileIndex, batchTotalFiles),
+                                    onProgress = onProgress,
+                                )
+                                batchCompletedBytes += act.remote.size
                                 db.upsertBaseFile(folder.folderId, written)
                                 db.addLog("info", folder.folderId, act.relPath, "Reverted local change to server version")
                                 down++
@@ -278,6 +272,13 @@ class SyncManager(
                             }
                         } else {
                             blocked++
+                            blockedFiles.add(
+                                BlockedFileInfo(
+                                    relPath = act.relPath,
+                                    reason = act.reason,
+                                    willDeleteLocally = act.remote == null || !act.remote.exists(),
+                                )
+                            )
                             issues.add(StatusIssueDto(act.relPath, "local_change_blocked", act.reason))
                             db.addLog("warn", folder.folderId, act.relPath, act.reason)
                         }
@@ -303,7 +304,60 @@ class SyncManager(
         onProgress?.invoke(null)
         onPhase?.invoke(null)
         client.reportStatus(creds, folder.folderId, manifest.currentSeq, issues)
-        FolderSyncSummary(down, up, del, conflicts, blocked, localOnly, errors)
+        FolderSyncSummary(down, up, del, conflicts, blocked, blockedFiles, localOnly, errors)
+    }
+
+    private fun downloadResumableToSaf(
+        creds: PairedCredentials,
+        folder: RemoteFolderDto,
+        treeUri: Uri,
+        relPath: String,
+        remote: FileState,
+        batch: BatchMeta,
+        onProgress: ((TransferProgress?) -> Unit)?,
+    ): FileState {
+        val startedMs = System.currentTimeMillis()
+        val total = remote.size
+        val safeKey = remote.sha256.ifBlank { relPath.hashCode().toString() }
+        val partFile = File(downloadCacheDir, "$safeKey.part")
+
+        client.downloadToPartFile(
+            creds = creds,
+            folderId = folder.folderId,
+            relPath = relPath,
+            expectedSize = total,
+            partFile = partFile,
+            batch = batch,
+        ) { totalSoFar, sessionBytes ->
+            val elapsedSec = ((System.currentTimeMillis() - startedMs).coerceAtLeast(1L)) / 1000.0
+            onProgress?.invoke(
+                TransferProgress(
+                    folderId = folder.folderId,
+                    relPath = relPath,
+                    direction = "download",
+                    bytesTransferred = totalSoFar,
+                    totalBytes = total,
+                    batchCompletedBytes = batch.completedBytes + totalSoFar,
+                    batchTotalBytes = batch.totalBytes,
+                    batchFileIndex = batch.fileIndex,
+                    batchTotalFiles = batch.totalFiles,
+                    bytesPerSec = (sessionBytes / elapsedSec).toLong(),
+                )
+            )
+        }
+
+        val written = try {
+            FileInputStream(partFile).use { fis ->
+                saf.writeFile(treeUri, relPath, fis, remote.sha256)
+            }
+        } catch (e: Exception) {
+            if (e.message?.contains("SHA-256 mismatch", ignoreCase = true) == true) {
+                partFile.delete()
+            }
+            throw e
+        }
+        partFile.delete()
+        return written
     }
 
     companion object {

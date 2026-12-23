@@ -16,9 +16,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -63,6 +65,7 @@ import com.journeyapps.barcodescanner.ScanOptions
 import com.kitchensync.app.data.LocalDb
 import com.kitchensync.app.data.PairedCredentials
 import com.kitchensync.app.data.SecurePrefs
+import com.kitchensync.app.sync.BlockedFileInfo
 import com.kitchensync.app.sync.SyncClient
 import com.kitchensync.app.sync.SyncRuntime
 import com.kitchensync.app.sync.SyncWorker
@@ -134,6 +137,7 @@ fun KitchenSyncApp() {
     val activeCreds = creds!!
     var tab by remember { mutableIntStateOf(0) }
     var pickingForFolderId by remember { mutableStateOf<String?>(null) }
+    var revertPrompt by remember { mutableStateOf<Triple<String, String, List<BlockedFileInfo>>?>(null) }
 
     LaunchedEffect(activeCreds.deviceId) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -162,7 +166,7 @@ fun KitchenSyncApp() {
             TopAppBar(
                 title = {
                     Column {
-                        Text("KitchenSync v0.1.11", fontWeight = FontWeight.Bold)
+                        Text("KitchenSync v0.2.6", fontWeight = FontWeight.Bold)
                         Text(
                             text = when {
                                 !uiState.serviceRunning -> "Stopped · Tap Start to resume"
@@ -346,7 +350,8 @@ fun KitchenSyncApp() {
                 } else {
                     LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         items(folders, key = { it.folderId }) { f ->
-                            val mapping = mappings[f.folderId]
+                            val rawMapping = mappings[f.folderId]
+                            val mapping = rawMapping?.takeIf { it.treeUri.startsWith("content://") }
                             val sum = summaries[f.folderId]
                             val folderIssues = (sum?.blocked ?: 0) + (sum?.conflicts ?: 0) + (sum?.errors ?: 0)
                             val isBehind = f.lastSyncedSeq < 0 || f.lastSyncedSeq < f.currentSeq
@@ -411,7 +416,9 @@ fun KitchenSyncApp() {
                                             Text(if (mapping == null) "Pick Local Folder" else "Change Folder")
                                         }
                                         if (mapping != null && f.mode == "receive_only" && (sum?.blocked ?: 0) > 0) {
-                                            Button(onClick = { SyncRuntime.revertFolder(context, f.folderId) }) {
+                                            Button(onClick = {
+                                                revertPrompt = Triple(f.folderId, f.label, sum?.blockedFiles.orEmpty())
+                                            }) {
                                                 Text("Revert Local Changes")
                                             }
                                         }
@@ -442,6 +449,62 @@ fun KitchenSyncApp() {
                     }
                 }
             }
+        }
+
+        revertPrompt?.let { (folderId, folderLabel, files) ->
+            AlertDialog(
+                onDismissRequest = { revertPrompt = null },
+                title = { Text("Revert \"$folderLabel\"?") },
+                text = {
+                    Column {
+                        Text(
+                            "The following ${files.size} file(s) will be reverted to match the server:",
+                            fontSize = 13.sp,
+                            color = Color(0xFFCBD5E1),
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        LazyColumn(
+                            modifier = Modifier.heightIn(max = 260.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            items(files, key = { it.relPath }) { item ->
+                                Column {
+                                    Text(
+                                        text = if (item.willDeleteLocally) "DELETE LOCAL" else "OVERWRITE FROM SERVER",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (item.willDeleteLocally) Color(0xFFF87171) else Color(0xFFFBBF24),
+                                    )
+                                    Text(
+                                        text = item.relPath,
+                                        fontSize = 12.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = Color.White,
+                                    )
+                                    Text(
+                                        text = item.reason,
+                                        fontSize = 11.sp,
+                                        color = Color(0xFF94A3B8),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(onClick = {
+                        revertPrompt = null
+                        SyncRuntime.revertFolder(context, folderId)
+                    }) {
+                        Text("Revert (${files.size})")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { revertPrompt = null }) {
+                        Text("Cancel")
+                    }
+                },
+            )
         }
     }
 }
