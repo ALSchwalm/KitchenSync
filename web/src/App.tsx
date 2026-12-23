@@ -253,6 +253,13 @@ export default function App() {
                       <AlertTriangle className="h-5 w-5 text-amber-400" />
                       <span className="text-lg font-semibold text-amber-300">{totalIssues} Issue(s)</span>
                     </>
+                  ) : activeTransfers.length > 0 ? (
+                    <>
+                      <RefreshCw className="h-5 w-5 animate-spin text-sky-400" />
+                      <span className="text-lg font-semibold text-sky-300">
+                        Syncing ({activeTransfers.length})
+                      </span>
+                    </>
                   ) : pendingCount > 0 ? (
                     <>
                       <RefreshCw className="h-5 w-5 text-sky-400" />
@@ -379,6 +386,10 @@ export default function App() {
                               >
                                 {f.stats.issue_count} issue{f.stats.issue_count > 1 ? 's' : ''} — inspect
                               </button>
+                            ) : activeTransfers.some((t) => t.folder_id === f.id) ? (
+                              <span className="rounded-full bg-sky-500/20 px-2 py-0.5 text-[11px] font-medium text-sky-300">
+                                Syncing
+                              </span>
                             ) : f.devices.length === 0 ? (
                               <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-slate-400">
                                 Unshared
